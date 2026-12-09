@@ -53,6 +53,12 @@ basic questions, coding tasks, with the long context loaded.
 - llama3-ko repeats the question back with f16 already (broken chat
   template); the tool warns instead of pretending the model is usable.
 - With a game using 2.3 GB of VRAM, qwen2.5-coder:7b dropped to q8_0 with 24K.
+- On llama.cpp (b13098) the same qwen2.5-coder:7b file fits f16 at 32K
+  (7116 MiB peak) and q4_0 is BROKEN the same way (facts 0/5, code 0/4): the
+  breakage is not Ollama's.
+
+With `--backend llama.cpp` the output ends with a `llama-server` command line
+instead of server settings; the table and verdicts read the same.
 
 ## Explaining a result to the user
 

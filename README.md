@@ -2,7 +2,7 @@
 
 **Find the largest context your GPU can hold for a local coding-agent model, without breaking its answers.**
 
-An agent skill and a small CLI for [Ollama](https://ollama.com). It measures on your own machine, per KV cache type (`f16`, `q8_0`, `q4_0`):
+An agent skill and a small CLI for [Ollama](https://ollama.com) and [llama.cpp](https://github.com/ggml-org/llama.cpp)'s `llama-server`. It measures on your own machine, per KV cache type (`f16`, `q8_0`, `q4_0`):
 
 - the largest context that keeps the model **fully on the GPU**,
 - speed at that context (decode tok/s, cold and warm time to first token),
@@ -65,11 +65,26 @@ Tuning fixes the truncation: the instructions now reach the model. It does not m
 
 A bigger model (14B) would follow rules better, but on an 8 GB GPU it does not fit and runs several times slower.
 
+### Same model on llama.cpp
+
+`llama-server` (build b13098, CUDA) with the same GGUF file Ollama uses:
+
+| KV | Max ctx on GPU | Peak VRAM | Decode | Quality |
+|---|---:|---:|---:|---|
+| f16 | 32K | 7116 MiB | 52 tok/s | ok → **recommended** |
+| q8_0 | 32K | 6287 MiB | 51 tok/s | ok |
+| q4_0 | 32K | 5839 MiB | 51 tok/s | **BROKEN** (facts 0/5, code 0/4) |
+
+q4_0 breaks this model on llama.cpp too, so the breakage comes from the model and the inference engine, not from Ollama. llama.cpp needs less spare memory than Ollama: f16 already fits the model's full 32K. Its default settings size the context and GPU layers to fit free VRAM on their own, so it does not have Ollama's 4096-token trap; it can instead pick a smaller context or move layers to the CPU when other apps hold VRAM.
+
 ---
 
 ## Install
 
-You need [Ollama](https://ollama.com/download) on `PATH`, Python 3.9+, and the model already pulled (`ollama pull qwen2.5-coder:7b`).
+You need Python 3.9+ and one of:
+
+- [Ollama](https://ollama.com/download) on `PATH`, with the model pulled (`ollama pull qwen2.5-coder:7b`);
+- [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) binaries (`llama-server` and `llama-fit-params`, releases from late 2025 on) and a GGUF file or an installed Ollama model.
 
 ### As an agent skill
 
@@ -163,6 +178,15 @@ llm-tuner rollback          # dry run
 llm-tuner rollback --yes    # restore the values from before the first apply
 ```
 
+**llama.cpp**
+
+```bash
+llm-tuner tune qwen2.5-coder:7b --backend llama.cpp --llama-bin /path/to/llama.cpp/bin
+llm-tuner tune ./model.gguf --backend llama.cpp      # llama-server on PATH
+```
+
+The model is a `.gguf` file or the name of an installed Ollama model (its weights are a GGUF file in Ollama's store). Whether a context fits fully on the GPU comes from llama.cpp's own memory projection (`llama-fit-params`), which loads no weights, so the search takes seconds; the model is then loaded once per KV type for speed and quality. The result is a `llama-server` command line to start it with; there is nothing to `apply`.
+
 **Other commands**
 
 | Command | What it does |
@@ -187,12 +211,16 @@ A check counts only if f16 itself does well on it. A clear drop on any check mar
 
 ## Limits
 
-- Ollama only (llama.cpp and vLLM are not supported).
+- Ollama and llama.cpp's `llama-server` only (not LM Studio or vLLM). `check`, `apply` and `quality` are Ollama only.
 - VRAM numbers need an NVIDIA GPU with `nvidia-smi`. Without one, the GPU fit still comes from Ollama's own report. AMD and Apple Silicon are untested.
 - The quality checks are a proxy: they catch broken output, not small accuracy losses on real coding work.
 - Results hold for the free VRAM at measurement time.
 
-Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB, Ollama 0.7.0 and 0.40.21.
+Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB, Ollama 0.7.0 and 0.40.21, llama.cpp b13098.
+
+## Measure on a free cloud GPU
+
+[notebooks/cloud_tune.ipynb](notebooks/cloud_tune.ipynb) runs `tune` on Google Colab's or Kaggle's free T4 (16 GB): open it there, pick a GPU runtime, run all cells. It saves the results as JSON; results from GPUs not listed here are welcome as an issue.
 
 ## Development
 

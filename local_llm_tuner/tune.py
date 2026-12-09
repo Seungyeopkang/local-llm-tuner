@@ -398,9 +398,9 @@ def tune_kv(
         return result
 
 
-def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any]:
+def _recall_guard(url: str, model: str, ctx: int, cpt: float, log, ask=None) -> Dict[str, Any]:
     try:
-        return _run_guard(url, model, ctx, cpt, log)
+        return _run_guard(url, model, ctx, cpt, log, ask)
     except (bench.BenchError, urllib.error.URLError, OSError, ValueError) as e:
         # No verdict rather than a crashed tune: the KV type stays unverified
         # and is not recommended.
@@ -408,11 +408,11 @@ def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, 
         return {"ctx": ctx, "error": str(e)}
 
 
-def _run_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any]:
+def _run_guard(url: str, model: str, ctx: int, cpt: float, log, ask=None) -> Dict[str, Any]:
     from . import quality  # quality imports this module
 
-    q = quality.needle_recall(url, model, ctx, cpt, n=QUALITY_NEEDLES)
-    b = quality.basics_check(url, model, ctx)
+    q = quality.needle_recall(url, model, ctx, cpt, n=QUALITY_NEEDLES, ask=ask)
+    b = quality.basics_check(url, model, ctx, ask=ask)
     q["basics_hits"] = b["hits"]
     q["basics_n"] = b["n"]
     q["basics_answers"] = b["answers"]
@@ -420,7 +420,7 @@ def _run_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any
     system = quality.build_haystack(
         int(ctx * quality.FILL_RATIO), quality.make_needles(QUALITY_NEEDLES), cpt
     )
-    c = quality.code_check(url, model, system, ctx)
+    c = quality.code_check(url, model, system, ctx, ask=ask)
     q["code_solved"] = c["solved"]
     q["code_n"] = c["n"]
     q["code_tasks"] = c["tasks"]
@@ -687,6 +687,15 @@ def format_text(t: Dict[str, Any]) -> str:
     if rec["kv"] == "q4_0":
         lines.append("Note: q4_0 KV saves the most memory but can lower answer quality on long contexts.")
     lines.append("")
+    if t.get("backend") == "llama.cpp":
+        lines.append("Start llama-server with (all layers on the GPU, fixed context):")
+        lines.append(t["config"]["command"])
+        lines.append(
+            "Without -c and -ngl, llama-server sizes both itself to fit free VRAM "
+            "(--fit, on by default): it may then pick a smaller context or move "
+            "layers to the CPU when other apps hold VRAM."
+        )
+        return "\n".join(lines)
     lines.append("Server settings (the tuner changed nothing; `llm-tuner apply --from <saved tune JSON> --yes` writes them with a backup, or set them yourself):")
     lines.append(t["config"]["shell"])
     lines.append("")

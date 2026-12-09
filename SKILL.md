@@ -1,8 +1,8 @@
 ---
 name: local-llm-tuner
-description: Measure and tune a local Ollama server for coding agents on the user's own GPU. Finds the largest context that stays fully on the GPU for each KV cache type (f16, q8_0, q4_0), checks that quantized KV does not break the model's answers, catches silent prompt truncation from Ollama's 4096-token default, and writes the settings with a backup. Use when the user runs a coding agent (Claude Code, OpenCode, Aider, Continue, Cline...) against Ollama, asks how to set num_ctx, OLLAMA_CONTEXT_LENGTH or OLLAMA_KV_CACHE_TYPE, says a local model forgets instructions, ignores the system prompt, answers off-topic or got slow with long prompts, or wants the best context size for their VRAM.
+description: Measure and tune a local Ollama or llama.cpp (llama-server) setup for coding agents on the user's own GPU. Finds the largest context that stays fully on the GPU for each KV cache type (f16, q8_0, q4_0), checks that quantized KV does not break the model's answers, catches silent prompt truncation from Ollama's 4096-token default, and writes the settings with a backup. Use when the user runs a coding agent (Claude Code, OpenCode, Aider, Continue, Cline...) against Ollama or llama-server, asks how to set num_ctx, OLLAMA_CONTEXT_LENGTH, OLLAMA_KV_CACHE_TYPE or llama-server's -c/-ctk/-ngl, says a local model forgets instructions, ignores the system prompt, answers off-topic or got slow with long prompts, or wants the best context size for their VRAM.
 license: MIT
-compatibility: Python 3.9+ (standard library only) and Ollama on PATH (tested with 0.7.0 and 0.40.21). VRAM numbers need an NVIDIA GPU with nvidia-smi; without one the GPU fit still comes from Ollama's own report. Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB.
+compatibility: Python 3.9+ (standard library only) and Ollama on PATH (tested with 0.7.0 and 0.40.21), or llama.cpp binaries with llama-fit-params (tested with b13098). VRAM numbers need an NVIDIA GPU with nvidia-smi; without one the GPU fit still comes from Ollama's own report. Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB.
 ---
 
 # local-llm-tuner
@@ -119,6 +119,27 @@ To undo: `python -m local_llm_tuner rollback` (dry run), then `--yes`.
 The KV cache type is server-wide; the context can also be set per model
 instead (the output includes a two-line Modelfile) or per request with the
 agent's own `num_ctx` option, which overrides the server default.
+
+### llama.cpp instead of Ollama
+
+If the user runs `llama-server` rather than Ollama:
+
+```
+python -m local_llm_tuner tune <model.gguf or Ollama model name> --backend llama.cpp --llama-bin <folder with llama-server>
+```
+
+`--llama-bin` can be left out when `llama-server` is on PATH or
+`LLAMA_CPP_BIN` is set; `llama-fit-params` must sit next to it (llama.cpp
+releases from late 2025 on). An installed Ollama model name works too: its
+GGUF file is used directly. The context search uses llama.cpp's own memory
+projection and takes seconds; speed and the quality guard then load the
+model once per KV type. The result is a `llama-server` command line to give
+the user; `check`, `apply` and `quality` do not apply to llama.cpp.
+
+llama-server's defaults size the context and GPU layers to free VRAM by
+themselves (`--fit`), so there is no 4096-token trap; the risk there is a
+quietly smaller context or layers on the CPU when other apps hold VRAM. The
+recommended command pins both (`-c N -ngl all`).
 
 ### 5. Optional: deeper quality comparison
 

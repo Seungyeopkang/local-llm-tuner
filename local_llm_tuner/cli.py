@@ -3,7 +3,7 @@ import json
 import sys
 from typing import List, Optional
 
-from . import __version__, apply, bench, check, probe, quality, tune
+from . import __version__, apply, bench, check, llamacpp, probe, quality, tune
 
 
 def _int_list(value: str) -> List[int]:
@@ -66,7 +66,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tune = sub.add_parser(
         "tune", help="find the largest context fully on GPU per KV cache type"
     )
-    p_tune.add_argument("model", help="installed Ollama model, e.g. qwen2.5-coder:7b")
+    p_tune.add_argument(
+        "model",
+        help="installed Ollama model, e.g. qwen2.5-coder:7b; with --backend "
+             "llama.cpp also a .gguf file",
+    )
+    p_tune.add_argument(
+        "--backend", choices=["ollama", "llama.cpp"], default="ollama",
+        help="server to tune (default ollama)",
+    )
+    p_tune.add_argument(
+        "--llama-bin", help="folder with llama-server and llama-fit-params "
+                            "(default: PATH or LLAMA_CPP_BIN)",
+    )
     p_tune.add_argument(
         "--kv", type=lambda v: [x.strip() for x in v.split(",") if x.strip()],
         default=tune.KV_TYPES, help="KV cache types to try (default f16,q8_0,q4_0)",
@@ -80,8 +92,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tune.add_argument("--warm-runs", type=int, default=2)
     p_tune.add_argument("--margin-mib", type=int, default=tune.DEFAULT_MARGIN_MIB,
                         help="VRAM to keep free (default 300)")
-    p_tune.add_argument("--port", type=int, default=tune.DEFAULT_PORT,
-                        help="port for the tuner's own ollama serve (default 11500)")
+    p_tune.add_argument("--port", type=int, default=None,
+                        help="port for the tuner's own server (default 11500, "
+                             "llama.cpp 11600)")
     p_tune.add_argument("--gpu", type=int, default=0)
     p_tune.add_argument(
         "--all", action="store_true",
@@ -161,6 +174,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "tune":
         log = (lambda m: print(m, file=sys.stderr))
         try:
+            if args.backend == "llama.cpp":
+                result = llamacpp.run_tune(
+                    args.model, kv_types=args.kv, target_ctx=args.target_ctx,
+                    prefix_tokens=args.prefix_tokens, warm_runs=args.warm_runs,
+                    gpu_index=args.gpu, margin_mib=args.margin_mib,
+                    port=args.port or llamacpp.DEFAULT_PORT, try_all=args.all,
+                    bin_dir=args.llama_bin, log=log,
+                )
+                _emit(result, args.json, tune.format_text(result), args.out)
+                return 0
             result = tune.run_tune(
                 args.model,
                 kv_types=args.kv,
@@ -169,11 +192,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 warm_runs=args.warm_runs,
                 gpu_index=args.gpu,
                 margin_mib=args.margin_mib,
-                port=args.port,
+                port=args.port or tune.DEFAULT_PORT,
                 try_all=args.all,
                 log=log,
             )
-        except (tune.TuneError, bench.BenchError) as e:
+        except (tune.TuneError, bench.BenchError, llamacpp.LlamaCppError) as e:
             print("error: %s" % e, file=sys.stderr)
             return 2
         _emit(result, args.json, tune.format_text(result), args.out)

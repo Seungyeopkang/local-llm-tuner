@@ -126,12 +126,12 @@ def basics_hit(answer: str, pattern: str) -> bool:
     return re.search(pattern, answer, re.IGNORECASE) is not None
 
 
-def basics_check(url: str, model: str, ctx: int) -> Dict[str, Any]:
+def basics_check(url: str, model: str, ctx: int, ask=None) -> Dict[str, Any]:
     """Ask the BASICS questions; count answers matching the expected pattern."""
     hits = 0
     answers = []
     for question, pattern in BASICS:
-        ans = _ask(url, model, "You are a helpful assistant.", question, ctx, 40)
+        ans = (ask or _ask)(url, model, "You are a helpful assistant.", question, ctx, 40)
         hit = basics_hit(ans, pattern)
         hits += hit
         answers.append({"question": question, "answer": ans.strip()[:80], "hit": hit})
@@ -223,11 +223,11 @@ def run_code_task(code: str, task: Dict[str, Any], timeout: float = 10.0) -> Dic
     return out
 
 
-def code_check(url: str, model: str, system: str, ctx: int) -> Dict[str, Any]:
+def code_check(url: str, model: str, system: str, ctx: int, ask=None) -> Dict[str, Any]:
     """Ask each CODE_TASK with `system` as context and run the answers."""
     tasks = []
     for task in CODE_TASKS:
-        ans = _ask(url, model, system, task["prompt"], ctx, 500)
+        ans = (ask or _ask)(url, model, system, task["prompt"], ctx, 500)
         result = run_code_task(extract_code(ans), task)
         result["name"] = task["name"]
         result["answer"] = ans.strip()[:160]
@@ -236,7 +236,7 @@ def code_check(url: str, model: str, system: str, ctx: int) -> Dict[str, Any]:
     return {"solved": solved, "n": len(tasks), "tasks": tasks}
 
 
-def needle_recall(url: str, model: str, ctx: int, cpt: float, n: int = 5) -> Dict[str, Any]:
+def needle_recall(url: str, model: str, ctx: int, cpt: float, n: int = 5, ask=None) -> Dict[str, Any]:
     """Short recall check used by `tune` as a guard against broken KV types."""
     needles = make_needles(n)
     system = build_haystack(int(ctx * FILL_RATIO), needles, cpt)
@@ -244,7 +244,7 @@ def needle_recall(url: str, model: str, ctx: int, cpt: float, n: int = 5) -> Dic
     answers = []
     for nd in needles:
         q = "What is the deploy token for %s? Reply with the token only." % nd["service"]
-        ans = _ask(url, model, system, q, ctx, 16)
+        ans = (ask or _ask)(url, model, system, q, ctx, 16)
         hit = needle_hit(ans, nd["token"])
         hits += hit
         answers.append(ans.strip()[:80])
