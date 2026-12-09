@@ -390,6 +390,51 @@ def calibrate_chars_per_token(base_url: str, model: str) -> Tuple[float, Optiona
     return cpt, r.get("server_load_ms")
 
 
+def measure_prefix(
+    base_url: str,
+    model: str,
+    ctx: int,
+    target: int,
+    warm_runs: int,
+    num_predict: int,
+    cpt: float,
+    log=print,
+) -> Dict[str, Any]:
+    """One cold request on a fresh ~`target`-token system prompt, then
+    `warm_runs` requests that reuse it with a different user turn."""
+    system = build_system_prompt(target, uuid.uuid4().hex[:12], cpt)
+    expected = len(system) / cpt
+    log("Scenario: prefix ~%d tokens (1 cold + %d warm)" % (target, warm_runs))
+
+    def msgs(question: str) -> List[Dict[str, str]]:
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": question},
+        ]
+
+    cold = chat(base_url, model, msgs(WARM_QUESTIONS[0]), ctx, num_predict)
+    warm = [
+        chat(base_url, model, msgs(WARM_QUESTIONS[(i + 1) % len(WARM_QUESTIONS)]), ctx, num_predict)
+        for i in range(warm_runs)
+    ]
+    truncated = is_truncated(cold.get("prompt_tokens_evaluated"), expected)
+    if truncated:
+        log(
+            "  WARNING: Ollama processed only %s of ~%d prompt tokens; "
+            "num_ctx=%d is too small and the system prompt was dropped."
+            % (cold.get("prompt_tokens_evaluated"), expected, ctx)
+        )
+    return {
+        "target_tokens": target,
+        "expected_prompt_tokens": int(expected),
+        "prompt_tokens": cold.get("prompt_tokens_evaluated"),
+        "truncated": truncated,
+        "summary": summarize_prefix(cold, warm),
+        "cold": cold,
+        "warm": warm,
+    }
+
+
 def run_bench(
     model: str,
     prefix_tokens: List[int],
@@ -433,38 +478,10 @@ def run_bench(
             for _ in range(max(1, warm_runs))
         ]
 
-        prefixes = []
-        for target in prefix_tokens:
-            system = build_system_prompt(target, uuid.uuid4().hex[:12], cpt)
-            expected = len(system) / cpt
-            log("Scenario: prefix ~%d tokens (1 cold + %d warm)" % (target, warm_runs))
-            msgs = lambda q: [
-                {"role": "system", "content": system},
-                {"role": "user", "content": q},
-            ]
-            cold = chat(base_url, model, msgs(WARM_QUESTIONS[0]), ctx, num_predict)
-            warm = [
-                chat(base_url, model, msgs(WARM_QUESTIONS[(i + 1) % len(WARM_QUESTIONS)]), ctx, num_predict)
-                for i in range(warm_runs)
-            ]
-            truncated = is_truncated(cold.get("prompt_tokens_evaluated"), expected)
-            if truncated:
-                log(
-                    "  WARNING: Ollama processed only %s of ~%d prompt tokens; "
-                    "num_ctx=%d is too small and the system prompt was dropped."
-                    % (cold.get("prompt_tokens_evaluated"), expected, ctx)
-                )
-            prefixes.append(
-                {
-                    "target_tokens": target,
-                    "expected_prompt_tokens": int(expected),
-                    "prompt_tokens": cold.get("prompt_tokens_evaluated"),
-                    "truncated": truncated,
-                    "summary": summarize_prefix(cold, warm),
-                    "cold": cold,
-                    "warm": warm,
-                }
-            )
+        prefixes = [
+            measure_prefix(base_url, model, ctx, target, warm_runs, num_predict, cpt, log)
+            for target in prefix_tokens
+        ]
 
         peak = sampler.peak_since(mark) if sampler else None
         res_after = residency(base_url, model) or res

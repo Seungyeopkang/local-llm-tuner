@@ -3,7 +3,7 @@ import json
 import sys
 from typing import List, Optional
 
-from . import __version__, bench, probe
+from . import __version__, bench, probe, tune
 
 
 def _int_list(value: str) -> List[int]:
@@ -46,8 +46,39 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="context window to request (default: smallest that fits)",
     )
     p_bench.add_argument("--gpu", type=int, default=0, help="GPU index for VRAM sampling")
+    p_bench.add_argument(
+        "--url", default=None,
+        help="Ollama server URL (default: from OLLAMA_HOST, else http://127.0.0.1:11434)",
+    )
     p_bench.add_argument("--json", action="store_true", help="print JSON")
     p_bench.add_argument("--out", help="also save JSON to this file")
+
+    p_tune = sub.add_parser(
+        "tune", help="find the largest context fully on GPU per KV cache type"
+    )
+    p_tune.add_argument("model", help="installed Ollama model, e.g. qwen2.5-coder:7b")
+    p_tune.add_argument(
+        "--kv", type=lambda v: [x.strip() for x in v.split(",") if x.strip()],
+        default=tune.KV_TYPES, help="KV cache types to try (default f16,q8_0,q4_0)",
+    )
+    p_tune.add_argument(
+        "--target-ctx", type=int, default=None,
+        help="context you want (default 65536, capped at the model's max)",
+    )
+    p_tune.add_argument("--prefix-tokens", type=int, default=8192,
+                        help="system prompt size for the speed check")
+    p_tune.add_argument("--warm-runs", type=int, default=2)
+    p_tune.add_argument("--margin-mib", type=int, default=tune.DEFAULT_MARGIN_MIB,
+                        help="VRAM to keep free (default 300)")
+    p_tune.add_argument("--port", type=int, default=tune.DEFAULT_PORT,
+                        help="port for the tuner's own ollama serve (default 11500)")
+    p_tune.add_argument("--gpu", type=int, default=0)
+    p_tune.add_argument(
+        "--all", action="store_true",
+        help="test every KV type even after one reaches the target",
+    )
+    p_tune.add_argument("--json", action="store_true", help="print JSON")
+    p_tune.add_argument("--out", help="also save JSON to this file")
 
     args = parser.parse_args(argv)
 
@@ -66,11 +97,33 @@ def main(argv: Optional[List[str]] = None) -> int:
                 num_predict=args.num_predict,
                 num_ctx=args.num_ctx,
                 gpu_index=args.gpu,
+                base_url=args.url,
                 log=log,
             )
         except bench.BenchError as e:
             print("error: %s" % e, file=sys.stderr)
             return 2
         _emit(result, args.json, bench.format_text(result), args.out)
+        return 0
+
+    if args.command == "tune":
+        log = (lambda m: print(m, file=sys.stderr))
+        try:
+            result = tune.run_tune(
+                args.model,
+                kv_types=args.kv,
+                target_ctx=args.target_ctx,
+                prefix_tokens=args.prefix_tokens,
+                warm_runs=args.warm_runs,
+                gpu_index=args.gpu,
+                margin_mib=args.margin_mib,
+                port=args.port,
+                try_all=args.all,
+                log=log,
+            )
+        except (tune.TuneError, bench.BenchError) as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        _emit(result, args.json, tune.format_text(result), args.out)
         return 0
     return 1

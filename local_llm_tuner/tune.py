@@ -1,0 +1,486 @@
+"""Find the largest context that stays fully on the GPU, per KV cache type.
+
+For each KV cache type (f16, q8_0, q4_0) the tuner starts its own
+`ollama serve` on a spare port with that setting, so the user's running
+server and its configuration are left alone. It then:
+
+  1. binary-searches a ladder of context sizes for the largest one where the
+     model loads 100% into VRAM (Ollama's /api/ps) with a VRAM safety margin;
+  2. at that size, measures decode speed and cold/warm prefix TTFT;
+  3. recommends the highest-precision KV type that reaches the target
+     context, or the one that gets closest, with ready-to-paste settings.
+
+Residency comes from Ollama itself, so the search works on any GPU vendor.
+Peak/free VRAM numbers need nvidia-smi and are omitted elsewhere.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from . import bench, probe
+
+KV_TYPES = ["f16", "q8_0", "q4_0"]
+CTX_LADDER = [4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072]
+DEFAULT_TARGET_CTX = 65536  # Ollama's own advice for coding agents
+DEFAULT_PORT = 11500
+DEFAULT_MARGIN_MIB = 300
+FULL_GPU = 0.999
+# Desktop compositors use ~0.5-1.5 GiB; much more means another app is busy.
+IDLE_WARN_MIB = 2048
+
+
+class TuneError(RuntimeError):
+    pass
+
+
+# ---------------------------------------------------------- Pure helpers
+
+
+def parse_model_max_context(show: Dict[str, Any]) -> Optional[int]:
+    """Read `<arch>.context_length` from an /api/show response."""
+    info = show.get("model_info") or {}
+    for key, value in info.items():
+        if key.endswith(".context_length") and isinstance(value, int):
+            return value
+    return None
+
+
+def ctx_candidates(model_max: Optional[int], ladder: List[int] = CTX_LADDER) -> List[int]:
+    """Ladder sizes up to the model's trained context, plus that context
+    itself when it falls between rungs. Capped at the top of the ladder."""
+    if not model_max:
+        return list(ladder)
+    out = [c for c in ladder if c <= model_max]
+    if model_max <= ladder[-1] and model_max not in out:
+        out.append(model_max)
+    return out
+
+
+def find_max_fit(
+    candidates: List[int], fits: Callable[[int], bool]
+) -> Tuple[Optional[int], Dict[int, bool]]:
+    """Largest candidate for which fits() is true, assuming fits is monotone
+    (if a context fits, every smaller one does too). Returns (best, tried)."""
+    tried: Dict[int, bool] = {}
+    lo, hi = 0, len(candidates) - 1
+    best = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        ctx = candidates[mid]
+        ok = fits(ctx)
+        tried[ctx] = ok
+        if ok:
+            best = ctx
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best, tried
+
+
+def recommend(
+    results: Dict[str, Dict[str, Any]], target_ctx: int
+) -> Optional[Dict[str, Any]]:
+    """Pick the highest-precision KV type whose max on-GPU context reaches the
+    target; otherwise the one that gets the most context (ties go to higher
+    precision)."""
+    tested = [kv for kv in KV_TYPES if kv in results and results[kv].get("max_ctx")]
+    if not tested:
+        return None
+    for kv in tested:
+        if results[kv]["max_ctx"] >= target_ctx:
+            return {"kv": kv, "num_ctx": target_ctx, "reaches_target": True}
+    best = max(tested, key=lambda kv: (results[kv]["max_ctx"], -KV_TYPES.index(kv)))
+    return {"kv": best, "num_ctx": results[best]["max_ctx"], "reaches_target": False}
+
+
+def server_env(kv: str) -> Dict[str, str]:
+    """Server settings for a KV type. Quantized KV needs flash attention."""
+    env = {"OLLAMA_KV_CACHE_TYPE": kv, "OLLAMA_NUM_PARALLEL": "1"}
+    if kv != "f16":
+        env["OLLAMA_FLASH_ATTENTION"] = "1"
+    return env
+
+
+def config_snippets(rec: Dict[str, Any], platform_name: str) -> Dict[str, str]:
+    env = {"OLLAMA_CONTEXT_LENGTH": str(rec["num_ctx"])}
+    env.update(server_env(rec["kv"]))
+    if rec["kv"] == "f16":
+        env.pop("OLLAMA_KV_CACHE_TYPE")  # f16 is the default
+    if platform_name == "Windows":
+        shell = "\n".join("setx %s %s" % kv for kv in env.items())
+        shell += "\n# then quit Ollama from the tray and start it again"
+    else:
+        shell = "\n".join("export %s=%s" % kv for kv in env.items())
+        shell += "\nollama serve\n# systemd: add Environment=\"KEY=VALUE\" lines via `systemctl edit ollama`"
+    modelfile = "FROM <model>\nPARAMETER num_ctx %d" % rec["num_ctx"]
+    return {"env": env, "shell": shell, "modelfile": modelfile}
+
+
+# ------------------------------------------------------------ Temp server
+
+
+def port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+class TempServer:
+    """`ollama serve` on its own port with given env; killed with its runners."""
+
+    def __init__(self, port: int, extra_env: Dict[str, str], log_path: str):
+        self.port = port
+        self.url = "http://127.0.0.1:%d" % port
+        self.extra_env = extra_env
+        self.log_path = log_path
+        self._proc: Optional[subprocess.Popen] = None
+        self._log = None
+
+    def start(self, timeout: float = 30.0) -> None:
+        if port_in_use(self.port):
+            raise TuneError(
+                "Port %d is already in use by another program; pass --port." % self.port
+            )
+        exe = shutil.which("ollama")
+        if not exe:
+            raise TuneError("ollama not found on PATH")
+        env = dict(os.environ)
+        for k in ("OLLAMA_FLASH_ATTENTION", "OLLAMA_KV_CACHE_TYPE", "OLLAMA_CONTEXT_LENGTH"):
+            env.pop(k, None)
+        env.update(self.extra_env)
+        env["OLLAMA_HOST"] = "127.0.0.1:%d" % self.port
+        env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+        self._log = open(self.log_path, "w", encoding="utf-8", errors="replace")
+        kwargs: Dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        self._proc = subprocess.Popen(
+            [exe, "serve"], env=env, stdout=self._log, stderr=subprocess.STDOUT, **kwargs
+        )
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self._proc.poll() is not None:
+                raise TuneError("ollama serve exited; see %s" % self.log_path)
+            if probe._get_json(self.url + "/api/version", timeout=1.0) is not None:
+                return
+            time.sleep(0.3)
+        self.stop()
+        raise TuneError("ollama serve did not start; see %s" % self.log_path)
+
+    def stop(self) -> None:
+        if self._proc and self._proc.poll() is None:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/PID", str(self._proc.pid), "/T", "/F"],
+                    capture_output=True,
+                )
+            else:
+                import signal
+                try:
+                    os.killpg(self._proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        if self._log:
+            self._log.close()
+            self._log = None
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+
+
+# ----------------------------------------------------------- Measurements
+
+
+def read_vram_free(gpu_index: int) -> Optional[int]:
+    out = probe._run(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+            "-i", str(gpu_index),
+        ]
+    )
+    try:
+        return int(out.strip()) if out else None
+    except ValueError:
+        return None
+
+
+def try_ctx(url: str, model: str, ctx: int, gpu_index: int, margin_mib: int) -> Dict[str, Any]:
+    """Load the model at `ctx` and report whether it sits fully in VRAM."""
+    error = None
+    try:
+        bench.chat(url, model, [{"role": "user", "content": "Hi"}], ctx, 1)
+    except (bench.BenchError, urllib.error.URLError, OSError) as e:
+        error = str(e)
+    res = bench.residency(url, model) if error is None else None
+    free = read_vram_free(gpu_index) if bench.VramSampler.available() else None
+    frac = res.get("gpu_fraction") if res else None
+    loaded_ctx = res.get("context_length") if res else None
+    fits = (
+        error is None
+        and frac is not None and frac >= FULL_GPU
+        and (loaded_ctx is None or loaded_ctx >= ctx)
+        and (free is None or free >= margin_mib)
+    )
+    return {
+        "ctx": ctx,
+        "fits": fits,
+        "gpu_fraction": frac,
+        "loaded_ctx": loaded_ctx,
+        "vram_free_mib": free,
+        "error": error,
+    }
+
+
+def tune_kv(
+    kv: str,
+    model: str,
+    candidates: List[int],
+    cpt: Optional[float],
+    prefix_tokens: int,
+    warm_runs: int,
+    num_predict: int,
+    gpu_index: int,
+    margin_mib: int,
+    port: int,
+    log,
+) -> Dict[str, Any]:
+    log_path = os.path.join(tempfile.gettempdir(), "llm-tuner-serve-%s.log" % kv)
+    log("== KV cache %s (server log: %s)" % (kv, log_path))
+    with TempServer(port, server_env(kv), log_path) as srv:
+        if cpt is None:
+            cpt, _ = bench.calibrate_chars_per_token(srv.url, model)
+            log("Calibrated %.2f chars/token" % cpt)
+
+        probes: Dict[int, Dict[str, Any]] = {}
+
+        def fits(ctx: int) -> bool:
+            r = try_ctx(srv.url, model, ctx, gpu_index, margin_mib)
+            probes[ctx] = r
+            pct = "-" if r["gpu_fraction"] is None else "%d%%" % (r["gpu_fraction"] * 100)
+            log(
+                "  ctx %6d: GPU %s, free %s MiB%s -> %s"
+                % (ctx, pct, r["vram_free_mib"] if r["vram_free_mib"] is not None else "-",
+                   ", error" if r["error"] else "", "fits" if r["fits"] else "no")
+            )
+            return r["fits"]
+
+        max_ctx, _ = find_max_fit(candidates, fits)
+        result: Dict[str, Any] = {
+            "kv": kv,
+            "max_ctx": max_ctx,
+            "probes": [probes[c] for c in sorted(probes)],
+            "speed": None,
+        }
+        if max_ctx is None:
+            log("  nothing fits fully on the GPU")
+            return result
+
+        sampler = bench.VramSampler(gpu_index) if bench.VramSampler.available() else None
+        if sampler:
+            sampler.start()
+        try:
+            mark = sampler.mark() if sampler else 0
+            bench.chat(srv.url, model, [{"role": "user", "content": "Hi"}], max_ctx, 1)
+            short = [
+                bench.chat(srv.url, model, [{"role": "user", "content": bench.SHORT_PROMPT}],
+                           max_ctx, num_predict)
+                for _ in range(2)
+            ]
+            target = min(prefix_tokens, int(max_ctx * 0.6))
+            prefix = bench.measure_prefix(
+                srv.url, model, max_ctx, target, warm_runs, num_predict, cpt, log
+            )
+            peak = sampler.peak_since(mark) if sampler else None
+        finally:
+            if sampler:
+                sampler.stop()
+
+        result["speed"] = {
+            "decode_tps": bench._median([r["server_decode_tps"] for r in short]),
+            "prefix_tokens": prefix["prompt_tokens"],
+            "prefix_truncated": prefix["truncated"],
+            "cold_ttft_ms": prefix["summary"]["cold_ttft_ms"],
+            "warm_ttft_ms": prefix["summary"]["warm_ttft_ms"],
+            "peak_vram_mib": peak,
+        }
+        result["chars_per_token"] = cpt
+        return result
+
+
+def unload_all(base_url: str, log) -> None:
+    """Free VRAM held by the user's own server so the search sees it all."""
+    ps = probe._get_json(base_url + "/api/ps")
+    for m in (ps or {}).get("models") or []:
+        name = m.get("name")
+        log("Unloading %s from %s to free VRAM" % (name, base_url))
+        try:
+            bench.unload_model(base_url, name)
+            bench.wait_unloaded(base_url, name)
+        except (urllib.error.URLError, OSError):
+            pass
+
+
+def run_tune(
+    model: str,
+    kv_types: List[str] = KV_TYPES,
+    target_ctx: Optional[int] = None,
+    prefix_tokens: int = 8192,
+    warm_runs: int = 2,
+    num_predict: int = 64,
+    gpu_index: int = 0,
+    margin_mib: int = DEFAULT_MARGIN_MIB,
+    port: int = DEFAULT_PORT,
+    try_all: bool = False,
+    log=print,
+) -> Dict[str, Any]:
+    for kv in kv_types:
+        if kv not in KV_TYPES:
+            raise TuneError("Unknown KV type %r; use %s" % (kv, ",".join(KV_TYPES)))
+
+    main_url = probe.ollama_base_url()
+    if probe._get_json(main_url + "/api/version") is not None:
+        if not bench.model_installed(model, bench.list_models(main_url)):
+            raise TuneError("Model %r is not installed. Run: ollama pull %s" % (model, model))
+        unload_all(main_url, log)
+        show = None
+        try:
+            show = bench._post_json(main_url + "/api/show", {"model": model})
+        except (urllib.error.URLError, OSError):
+            pass
+        model_max = parse_model_max_context(show or {})
+    else:
+        model_max = None
+
+    idle_used = bench.read_vram_used(gpu_index) if bench.VramSampler.available() else None
+    if idle_used is not None:
+        log("VRAM already used by other apps: %d MiB" % idle_used)
+
+    candidates = ctx_candidates(model_max)
+    target = target_ctx or min(DEFAULT_TARGET_CTX, model_max or DEFAULT_TARGET_CTX)
+    log("Model %s, max context %s, target %d, candidates %s"
+        % (model, model_max or "?", target, candidates))
+
+    # Highest precision first, so the search can stop at the first KV type
+    # that reaches the target: lower precision would only cost quality.
+    ordered = [kv for kv in KV_TYPES if kv in kv_types]
+    results: Dict[str, Dict[str, Any]] = {}
+    skipped: List[str] = []
+    cpt = None
+    for kv in ordered:
+        reached = [k for k, r in results.items() if (r.get("max_ctx") or 0) >= target]
+        if reached and not try_all:
+            skipped.append(kv)
+            continue
+        r = tune_kv(kv, model, candidates, cpt, prefix_tokens, warm_runs,
+                    num_predict, gpu_index, margin_mib, port, log)
+        cpt = r.get("chars_per_token", cpt)
+        results[kv] = r
+        time.sleep(2.0)  # let the driver release the old runner's VRAM
+    if skipped:
+        log("Skipped %s: a higher-precision KV type already reaches the target "
+            "(use --all to compare them anyway)" % ",".join(skipped))
+
+    rec = recommend(results, target)
+    snippets = config_snippets(rec, platform.system()) if rec else None
+    return {
+        "model": model,
+        "model_max_ctx": model_max,
+        "target_ctx": target,
+        "margin_mib": margin_mib,
+        "idle_vram_used_mib": idle_used,
+        "skipped_kv": skipped,
+        "results": results,
+        "recommendation": rec,
+        "config": snippets,
+    }
+
+
+# ----------------------------------------------------------------- Output
+
+
+def format_text(t: Dict[str, Any]) -> str:
+    f = bench._fmt
+    lines = [
+        "Model %s  (model max ctx %s, target %d, VRAM margin %d MiB)"
+        % (t["model"], t["model_max_ctx"] or "?", t["target_ctx"], t["margin_mib"]),
+    ]
+    idle = t.get("idle_vram_used_mib")
+    if idle is not None:
+        lines.append(
+            "Other apps were using %d MiB of VRAM during the run. Results hold for "
+            "that load; closing apps (games, browsers) frees room for more context." % idle
+        )
+        if idle >= IDLE_WARN_MIB:
+            lines.append(
+                "WARN: that is a lot. Re-run with those apps closed if you normally "
+                "use Ollama without them."
+            )
+    lines += [
+        "",
+        "| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | Prefix tokens | Cold TTFT ms | Warm TTFT ms |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for kv in KV_TYPES:
+        r = t["results"].get(kv)
+        if not r:
+            continue
+        s = r.get("speed") or {}
+        lines.append(
+            "| %s | %s | %s | %s | %s%s | %s | %s |"
+            % (kv, f(r["max_ctx"]) if r["max_ctx"] else "none",
+               f(s.get("peak_vram_mib")), f(s.get("decode_tps"), "%.1f"),
+               f(s.get("prefix_tokens")), " TRUNCATED" if s.get("prefix_truncated") else "",
+               f(s.get("cold_ttft_ms")), f(s.get("warm_ttft_ms")))
+        )
+    if t.get("skipped_kv"):
+        lines.append(
+            "Not tested: %s (a higher-precision KV type already reaches the target; "
+            "--all compares them)." % ", ".join(t["skipped_kv"])
+        )
+    rec = t["recommendation"]
+    lines.append("")
+    if not rec:
+        lines.append("No KV type keeps this model fully on the GPU. Try a smaller model or quantization.")
+        return "\n".join(lines)
+    if rec["reaches_target"]:
+        lines.append(
+            "Recommendation: KV %s with num_ctx %d (target reached, model fully on GPU)."
+            % (rec["kv"], rec["num_ctx"])
+        )
+    else:
+        lines.append(
+            "Recommendation: KV %s with num_ctx %d. The target %d does not fit fully on "
+            "this GPU; above %d part of the model runs on the CPU."
+            % (rec["kv"], rec["num_ctx"], t["target_ctx"], rec["num_ctx"])
+        )
+    if rec["kv"] == "q4_0":
+        lines.append("Note: q4_0 KV saves the most memory but can lower answer quality on long contexts.")
+    lines.append("")
+    lines.append("Server settings (apply yourself; the tuner changed nothing):")
+    lines.append(t["config"]["shell"])
+    lines.append("")
+    lines.append("Or per model (num_ctx only; the KV type is server-wide):")
+    lines.append(t["config"]["modelfile"])
+    return "\n".join(lines)
