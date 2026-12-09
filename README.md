@@ -46,6 +46,25 @@ Recommendation: KV q8_0 with num_ctx 32768 (target reached, model fully on GPU).
 
 More: [references/reading-results.md](references/reading-results.md).
 
+### In a real agent-style task
+
+After applying the recommendation (q8_0, 32K) for qwen2.5-coder:7b, an agent-style request was sent the way agents send it, without `num_ctx`: six real source files and three tasks, about 20K tokens, with six rules at the very start of the system prompt.
+
+| | Default (4096) | Tuned (q8_0, 32K) |
+|---|---|---|
+| Prompt reaching the model | cut to 4096 tokens: the start, with the rules, is lost | all of it |
+| Result | did not finish within 10 minutes; stopped | finished |
+| Codeword stated only in the system prompt | — | answered correctly |
+| New code reusing helpers defined at the top of the first file | — | yes |
+| System-prompt rules followed | — | 4 of 6 (wrote English instead of Korean, left out the closing line) |
+
+Tuning fixes the truncation: the instructions now reach the model. It does not make a 7B model perfect. In a long context it still drops some rules. Two things help:
+
+- repeat the rules that matter most at the end of the request, not only in the system prompt;
+- keep the number of rules small.
+
+A bigger model (14B) would follow rules better, but on an 8 GB GPU it does not fit and runs several times slower.
+
 ---
 
 ## Install
