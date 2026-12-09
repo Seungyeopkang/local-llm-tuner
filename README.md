@@ -111,7 +111,15 @@ git clone https://github.com/Seungyeopkang/local-llm-tuner ~/.claude/skills/loca
 git clone https://github.com/Seungyeopkang/local-llm-tuner "$env:USERPROFILE\.claude\skills\local-llm-tuner"
 ```
 
-For other agents that read `SKILL.md` skills, clone it into their skills directory instead.
+Other agents that read `SKILL.md` skills:
+
+| Agent | Install |
+|---|---|
+| Google Antigravity | clone into `<project>/.agents/skills/local-llm-tuner` (that project only) or `~/.gemini/config/skills/local-llm-tuner` (all projects) |
+| Gemini CLI | `gemini skills install https://github.com/Seungyeopkang/local-llm-tuner` (add `--scope workspace` for the current folder only) |
+| Others | clone into the agent's skills directory |
+
+Tested: Claude Code finds the skill from a plain request and follows check → tune → ask before apply; Antigravity loads it from `.agents/skills` and follows the same steps; Gemini CLI installs it and reads its description.
 
 ### As a CLI
 
