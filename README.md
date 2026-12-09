@@ -12,9 +12,8 @@ An agent skill and a small CLI for [Ollama](https://ollama.com) and [llama.cpp](
 | qwen2.5-coder:7b on an RTX 4060 8GB | Before | After |
 |---|---|---|
 | Context the agent gets | 4,096 tokens (longer prompts cut silently) | **32,768 tokens** (model maximum) |
-| Model on the GPU | 100% | 100% |
-| Generation speed | 53 tok/s | 53 tok/s |
-| KV cache setting | f16 (default) | q8_0. q4_0 was tested and **rejected: it breaks this model** |
+| Model on the GPU | 100% | 100%, 53 tok/s at the full context |
+| KV cache setting | f16 (default) | q8_0 (q4_0 tested and **rejected: it breaks this model**) |
 
 ---
 
