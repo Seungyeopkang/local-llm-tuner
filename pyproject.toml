@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "local-llm-tuner"
+version = "0.0.1"
+description = "Benchmark and tune local LLM serving (Ollama) for coding-agent workloads"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+llm-tuner = "local_llm_tuner.cli:main"
+
+[tool.setuptools]
+packages = ["local_llm_tuner"]
