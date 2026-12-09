@@ -20,7 +20,7 @@ Coding agents (Claude Code, OpenCode, Aider, Continue, Cline...) send long promp
 
 1. **Silent truncation.** Ollama loads models with a **4096-token context** by default (under 24 GB VRAM). A longer prompt loses its beginning, system prompt and tool definitions included, with no error. The model still answers, just badly.
 2. **CPU spill.** Raise the context too far and part of the model moves to the CPU. It keeps working, several times slower.
-3. **Broken KV quantization.** Compressing the KV cache buys context, but on some models it wrecks the output. On an RTX 4060, `qwen2.5-coder:7b` with `OLLAMA_KV_CACHE_TYPE=q4_0` answers *"What is 2+2?"* with *"Two thousand two two."*, while `llama3-ko 8B` with the same setting answers exactly as with f16. Guides that say "q4_0 is fine" can't know which kind your model is.
+3. **Broken KV quantization.** Compressing the KV cache buys context, but on some models it wrecks the output. On an RTX 4060, `qwen2.5-coder:7b` with `OLLAMA_KV_CACHE_TYPE=q4_0` answers *"What is 2+2?"* with *"Two thousand two two."*, while `qwen2.5-coder:14b` (same family) and `llama3-ko 8B` with the same setting answer exactly as with f16. Guides that say "q4_0 is fine" can't know which kind your model is.
 
 The limits depend on your GPU, model, Ollama version and whatever else uses VRAM, so they are measured, not looked up.
 
@@ -43,6 +43,17 @@ Recommendation: KV q8_0 with num_ctx 32768 (target reached, model fully on GPU).
 | gemma:2b | 4K | f16, 8K (model max) |
 | llama3-ko 8B | 4K | q8_0, 8K, plus a warning: the model fails basic questions even with f16 (broken chat template) |
 | qwen2.5-coder:14b | — | doesn't fit in 8 GB at any setting (49–67% on GPU, 8 tok/s) |
+
+### On a 16 GB GPU (Colab T4, free)
+
+Run with [the cloud notebook](notebooks/cloud_tune.ipynb):
+
+| Model | f16 | q8_0 | q4_0 | Recommendation |
+|---|---|---|---|---|
+| qwen2.5-coder:7b | 32K, 6451 MiB | 32K, 5615 MiB | 32K, **BROKEN** (2+2 → "2222", code 0/4) | **f16, 32K**, 31 tok/s |
+| qwen2.5-coder:14b | 28K, 13811 MiB | 32K, 11769 MiB | 32K, ok (facts 5/5, code 4/4) | **q8_0, 32K**, 13 tok/s |
+
+The 14B model that does not fit on 8 GB runs fully on the GPU at its maximum context here. q4_0 breaks the 7B model on every setup tested (RTX 4060 with Ollama and with llama.cpp, T4 with Ollama) but not the 14B model of the same family.
 
 More: [references/reading-results.md](references/reading-results.md).
 
@@ -216,11 +227,11 @@ A check counts only if f16 itself does well on it. A clear drop on any check mar
 - The quality checks are a proxy: they catch broken output, not small accuracy losses on real coding work.
 - Results hold for the free VRAM at measurement time.
 
-Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB, Ollama 0.7.0 and 0.40.21, llama.cpp b13098.
+Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB, Ollama 0.7.0 and 0.40.21, llama.cpp b13098; and on Google Colab's Tesla T4 16GB with the current Ollama.
 
 ## Measure on a free cloud GPU
 
-[notebooks/cloud_tune.ipynb](notebooks/cloud_tune.ipynb) runs `tune` on Google Colab's or Kaggle's free T4 (16 GB): open it there, pick a GPU runtime, run all cells. It saves the results as JSON; results from GPUs not listed here are welcome as an issue.
+[notebooks/cloud_tune.ipynb](notebooks/cloud_tune.ipynb) runs `tune` on Google Colab's or Kaggle's free T4 (16 GB): open it there, pick a GPU runtime, run all cells. It saves the results as JSON (the T4 table above came from it); results from GPUs not listed here are welcome as an issue.
 
 ## Development
 

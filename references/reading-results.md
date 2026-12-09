@@ -57,6 +57,21 @@ basic questions, coding tasks, with the long context loaded.
   (7116 MiB peak) and q4_0 is BROKEN the same way (facts 0/5, code 0/4): the
   breakage is not Ollama's.
 
+On a Tesla T4 16GB (Google Colab, current Ollama):
+
+| Model | KV | Max ctx on GPU | Peak VRAM | Decode | Quality | Result |
+|---|---|---:|---:|---:|---|---|
+| qwen2.5-coder:7b | f16 | 32K | 6451 MiB | 31 tok/s | 5/5, 6/6, 4/4 ok | **recommended** |
+| | q8_0 | 32K | 5615 MiB | 29 tok/s | 5/5, 6/6, 4/4 ok | |
+| | q4_0 | 32K | 5167 MiB | 29 tok/s | 0/5, 4/6, 0/4 **BROKEN** | never |
+| qwen2.5-coder:14b | f16 | 28K | 13811 MiB | 13 tok/s | 5/5, 6/6, 4/4 ok | |
+| | q8_0 | 32K | 11769 MiB | 13 tok/s | 5/5, 6/6, 4/4 ok | **recommended** |
+| | q4_0 | 32K | 10233 MiB | 13 tok/s | 5/5, 6/6, 4/4 ok | |
+
+- q4_0 breaks qwen2.5-coder:7b on every setup measured (on the T4 it
+  answers 2+2 with "2222") but leaves qwen2.5-coder:14b of the same family
+  intact: measure each model, not each family.
+
 With `--backend llama.cpp` the output ends with a `llama-server` command line
 instead of server settings; the table and verdicts read the same.
 
