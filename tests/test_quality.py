@@ -33,6 +33,26 @@ class ScoringTest(unittest.TestCase):
         self.assertAlmostEqual(quality.similarity("a b c d", "a b c e"), 0.75)
 
 
+class BasicsTest(unittest.TestCase):
+    def pattern(self, i):
+        return quality.BASICS[i][1]
+
+    def test_observed_answers(self):
+        # qwen2.5-coder:7b, f16 vs q4_0 KV (measured).
+        self.assertTrue(quality.basics_hit("4", self.pattern(0)))
+        self.assertFalse(quality.basics_hit("Two thousand two two.", self.pattern(0)))
+        self.assertTrue(quality.basics_hit("s[::-1]", self.pattern(4)))
+        self.assertTrue(quality.basics_hit("```python\nreversed(s)\n```", self.pattern(4)))
+        self.assertFalse(quality.basics_hit("Certainly", self.pattern(4)))
+
+    def test_word_boundaries(self):
+        self.assertFalse(quality.basics_hit("14", self.pattern(0)))
+        self.assertTrue(quality.basics_hit("Paris.", self.pattern(2)))
+        self.assertTrue(quality.basics_hit("`def`", self.pattern(3)))
+        self.assertFalse(quality.basics_hit("define", self.pattern(3)))
+        self.assertTrue(quality.basics_hit("Seven", self.pattern(5)))
+
+
 class CompareTest(unittest.TestCase):
     def test_agreement_against_f16(self):
         n = len(quality.OPEN_QUESTIONS)

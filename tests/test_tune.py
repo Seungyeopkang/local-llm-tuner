@@ -48,8 +48,8 @@ class RecommendTest(unittest.TestCase):
     def test_prefers_precision_when_target_reached(self):
         results = {
             "f16": {"max_ctx": 24576},
-            "q8_0": {"max_ctx": 32768},
-            "q4_0": {"max_ctx": 32768},
+            "q8_0": {"max_ctx": 32768, "quality_ok": True},
+            "q4_0": {"max_ctx": 32768, "quality_ok": True},
         }
         rec = tune.recommend(results, 32768)
         self.assertEqual(rec, {"kv": "q8_0", "num_ctx": 32768, "reaches_target": True})
@@ -57,14 +57,15 @@ class RecommendTest(unittest.TestCase):
     def test_falls_back_to_largest(self):
         results = {
             "f16": {"max_ctx": 8192},
-            "q8_0": {"max_ctx": 16384},
-            "q4_0": {"max_ctx": 24576},
+            "q8_0": {"max_ctx": 16384, "quality_ok": True},
+            "q4_0": {"max_ctx": 24576, "quality_ok": True},
         }
         rec = tune.recommend(results, 65536)
         self.assertEqual(rec, {"kv": "q4_0", "num_ctx": 24576, "reaches_target": False})
 
     def test_tie_goes_to_precision(self):
-        results = {"q8_0": {"max_ctx": 16384}, "q4_0": {"max_ctx": 16384}}
+        results = {"q8_0": {"max_ctx": 16384, "quality_ok": True},
+                   "q4_0": {"max_ctx": 16384, "quality_ok": True}}
         self.assertEqual(tune.recommend(results, 65536)["kv"], "q8_0")
 
     def test_nothing_fits(self):
@@ -94,12 +95,54 @@ class QualityGuardTest(unittest.TestCase):
         tune.judge_quality(results)
         self.assertTrue(results["q4_0"]["quality_ok"])
 
-    def test_no_verdict_when_f16_recalls_little(self):
-        # gemma:2b found 0/10 even with f16.
+    def test_unverified_is_not_recommended(self):
+        # f16 recalls nothing and no basics data: nothing proves q8/q4 safe.
         results = self._results(0.0, 0.0, 0.0)
         tune.judge_quality(results)
         self.assertIsNone(results["q8_0"]["quality_ok"])
-        self.assertEqual(tune.recommend(results, 32768)["kv"], "q4_0")
+        self.assertEqual(
+            tune.recommend(results, 32768),
+            {"kv": "f16", "num_ctx": 8192, "reaches_target": False},
+        )
+
+
+class QualityVerdictTest(unittest.TestCase):
+    def test_qwen7b_q4_broken_by_both(self):
+        ref = {"recall": 1.0, "basics_hits": 6}
+        self.assertFalse(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 1}))
+
+    def test_basics_alone_catch_breakage(self):
+        # Model that recalls nothing even with f16 (llama3-ko, gemma:2b).
+        ref = {"recall": 0.0, "basics_hits": 6}
+        self.assertFalse(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 2}))
+        self.assertTrue(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 6}))
+
+    def test_one_miss_is_noise(self):
+        ref = {"recall": 1.0, "basics_hits": 6}
+        self.assertTrue(tune.quality_verdict(ref, {"recall": 1.0, "basics_hits": 5}))
+
+    def test_recall_failure_wins_over_basics(self):
+        ref = {"recall": 1.0, "basics_hits": 6}
+        self.assertFalse(tune.quality_verdict(ref, {"recall": 0.2, "basics_hits": 6}))
+
+    def test_no_verdict_when_f16_weak_on_both(self):
+        ref = {"recall": 0.0, "basics_hits": 2}
+        self.assertIsNone(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 2}))
+
+    def _answers(self, *texts):
+        return [{"answer": t} for t in texts]
+
+    def test_identical_answers_prove_no_change(self):
+        # llama3-ko: broken template, but q4_0 answers word for word like f16.
+        echo = self._answers("What is 2+2? Answer with the number only.assistant")
+        ref = {"recall": 0.0, "basics_hits": 0, "basics_answers": echo}
+        q = {"recall": 0.0, "basics_hits": 0, "basics_answers": echo}
+        self.assertTrue(tune.quality_verdict(ref, q))
+
+    def test_different_answers_stay_unknown(self):
+        ref = {"recall": 0.0, "basics_hits": 0, "basics_answers": self._answers("a b c d")}
+        q = {"recall": 0.0, "basics_hits": 0, "basics_answers": self._answers("x y z w")}
+        self.assertIsNone(tune.quality_verdict(ref, q))
 
 
 class BestPartialTest(unittest.TestCase):

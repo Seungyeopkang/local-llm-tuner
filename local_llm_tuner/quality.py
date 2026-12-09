@@ -19,6 +19,7 @@ from __future__ import annotations
 import difflib
 import os
 import random
+import re
 import statistics
 import string
 import sys
@@ -93,6 +94,37 @@ def _ask(url: str, model: str, system: str, question: str, ctx: int, num_predict
     return (r.get("message") or {}).get("content") or ""
 
 
+# Questions nearly every chat model gets right with f16. A KV type that makes
+# the model miss them is broken, whatever the model's long-context skill
+# (llama3-ko and gemma:2b recall no planted facts even with f16, so the
+# needle check alone cannot judge them).
+BASICS = [
+    ("What is 2+2? Answer with the number only.", r"\b4\b|\bfour\b"),
+    ("What is 7 times 8? Answer with the number only.", r"\b56\b|fifty-six"),
+    ("What is the capital of France? Answer with one word.", r"paris"),
+    ("Which Python keyword defines a function? Answer with one word.", r"\bdef\b"),
+    ("Write one Python expression that reverses the string s. Code only.",
+     r"\[\s*::\s*-1\s*\]|reversed\s*\("),
+    ("How many days are in a week? Answer with the number only.", r"\b7\b|\bseven\b"),
+]
+
+
+def basics_hit(answer: str, pattern: str) -> bool:
+    return re.search(pattern, answer, re.IGNORECASE) is not None
+
+
+def basics_check(url: str, model: str, ctx: int) -> Dict[str, Any]:
+    """Ask the BASICS questions; count answers matching the expected pattern."""
+    hits = 0
+    answers = []
+    for question, pattern in BASICS:
+        ans = _ask(url, model, "You are a helpful assistant.", question, ctx, 40)
+        hit = basics_hit(ans, pattern)
+        hits += hit
+        answers.append({"question": question, "answer": ans.strip()[:80], "hit": hit})
+    return {"hits": hits, "n": len(BASICS), "answers": answers}
+
+
 def needle_recall(url: str, model: str, ctx: int, cpt: float, n: int = 5) -> Dict[str, Any]:
     """Short recall check used by `tune` as a guard against broken KV types."""
     needles = make_needles(n)
@@ -131,6 +163,8 @@ def run_kv(
                            "answer": ans.strip(), "hit": hit})
         log("  needle recall %d/%d" % (sum(r["hit"] for r in recall), len(recall)))
         open_answers = [_ask(srv.url, model, system, q, ctx, 160) for q in OPEN_QUESTIONS]
+        basics = basics_check(srv.url, model, ctx)
+        log("  basic questions %d/%d" % (basics["hits"], basics["n"]))
         repeat = None
         if repeat_open:
             repeat = [_ask(srv.url, model, system, q, ctx, 160) for q in OPEN_QUESTIONS]
@@ -141,6 +175,7 @@ def run_kv(
             "recall": sum(r["hit"] for r in recall) / len(recall) if recall else None,
             "open_answers": open_answers,
             "open_repeat": repeat,
+            "basics": basics,
             "gpu_fraction": res.get("gpu_fraction"),
             "seconds": round(time.time() - t0, 1),
         }
@@ -223,8 +258,8 @@ def format_text(q: Dict[str, Any]) -> str:
         "Model %s  num_ctx %d  context ~%d tokens  %d needles"
         % (q["model"], q["num_ctx"], q["context_tokens"], q["n_needles"]),
         "",
-        "| KV cache | Needle recall | Agreement with f16 | Identical answers | GPU | Time s |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| KV cache | Needle recall | Basic questions | Agreement with f16 | Identical answers | GPU | Time s |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for kv in tune.KV_TYPES:
         r = q["results"].get(kv)
@@ -234,8 +269,9 @@ def format_text(q: Dict[str, Any]) -> str:
         exact = r.get("exact_with_f16")
         label = "%s (rerun)" % kv if kv == "f16" else kv
         lines.append(
-            "| %s | %d/%d | %s | %s | %s | %s |"
+            "| %s | %d/%d | %s | %s | %s | %s | %s |"
             % (label, sum(n["hit"] for n in r["needles"]), len(r["needles"]),
+               "%d/%d" % (r["basics"]["hits"], r["basics"]["n"]) if r.get("basics") else "-",
                "-" if agree is None else "%d%%" % round(agree * 100),
                "-" if exact is None else "%d/%d" % (exact, len(OPEN_QUESTIONS)),
                "-" if r["gpu_fraction"] is None else "%d%%" % (r["gpu_fraction"] * 100),
@@ -243,7 +279,8 @@ def format_text(q: Dict[str, Any]) -> str:
         )
     lines += [
         "",
-        "Needle recall: planted facts found in the long context. Agreement: word-level "
+        "Needle recall: planted facts found in the long context. Basic questions: "
+        "short questions with one right answer (2+2, capital of France...). Agreement: word-level "
         "similarity of open coding answers to f16's; the f16 row compares f16 with "
         "itself, which is the noise floor.",
     ]

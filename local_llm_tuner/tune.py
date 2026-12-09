@@ -45,6 +45,11 @@ QUALITY_NEEDLES = 5
 QUALITY_CTX_CAP = 16384
 QUALITY_MAX_DROP = 0.2
 QUALITY_MIN_REF = 0.6
+# Basic questions: qwen2.5-coder:7b with q4_0 answered "2+2" with "Two
+# thousand two two." One extra miss is allowed as noise.
+BASICS_MAX_DROP = 1
+BASICS_MIN_REF = 4
+AGREEMENT_OK = 0.9
 
 
 class TuneError(RuntimeError):
@@ -101,10 +106,12 @@ def recommend(
     """Pick the highest-precision KV type whose max on-GPU context reaches the
     target; otherwise the one that gets the most context (ties go to higher
     precision)."""
+    # A quantized KV type only counts once its answers were shown to hold up:
+    # broken (False) is never used, and neither is unknown (None).
     tested = [
         kv for kv in KV_TYPES
         if kv in results and results[kv].get("max_ctx")
-        and results[kv].get("quality_ok") is not False  # broken answers: never
+        and (kv == "f16" or results[kv].get("quality_ok") is True)
     ]
     if not tested:
         return None
@@ -375,28 +382,67 @@ def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, 
     from . import quality  # quality imports this module
 
     q = quality.needle_recall(url, model, ctx, cpt, n=QUALITY_NEEDLES)
-    log("  recall guard at ctx %d: %d/%d planted facts found" % (ctx, q["hits"], q["n"]))
+    b = quality.basics_check(url, model, ctx)
+    q["basics_hits"] = b["hits"]
+    q["basics_n"] = b["n"]
+    q["basics_answers"] = b["answers"]
+    log("  quality guard at ctx %d: %d/%d planted facts, %d/%d basic questions"
+        % (ctx, q["hits"], q["n"], b["hits"], b["n"]))
     return q
 
 
 def judge_quality(results: Dict[str, Dict[str, Any]]) -> None:
     """Mark each KV type's quality_ok against the f16 reference, in place.
 
-    True: recall within QUALITY_MAX_DROP of f16. False: clearly worse, the
-    type is unsafe for this model. None: no verdict (f16 itself recalls too
-    little to compare against, or a result is missing).
+    Two checks, each used only when f16 itself does well enough on it:
+      * planted-fact recall within QUALITY_MAX_DROP of f16;
+      * basic questions within BASICS_MAX_DROP answers of f16.
+    False if either check says the KV type is clearly worse (unsafe for this
+    model), True if at least one check passed and none failed, None if
+    neither could judge.
     """
     ref = (results.get("f16") or {}).get("quality") or {}
-    ref_recall = ref.get("recall")
     for kv, r in results.items():
         if kv == "f16":
             r["quality_ok"] = True
             continue
-        q = r.get("quality") or {}
-        if ref_recall is None or q.get("recall") is None or ref_recall < QUALITY_MIN_REF:
-            r["quality_ok"] = None
-        else:
-            r["quality_ok"] = q["recall"] >= ref_recall - QUALITY_MAX_DROP
+        r["quality_ok"] = quality_verdict(ref, r.get("quality") or {})
+
+
+def basics_agreement(ref: Dict[str, Any], q: Dict[str, Any]) -> Optional[float]:
+    """Mean word similarity of the basic-question answers to f16's."""
+    from . import quality  # quality imports this module
+
+    a = [x["answer"] for x in ref.get("basics_answers") or []]
+    b = [x["answer"] for x in q.get("basics_answers") or []]
+    if not a or len(a) != len(b):
+        return None
+    return sum(quality.similarity(x, y) for x, y in zip(a, b)) / len(a)
+
+
+def quality_verdict(ref: Dict[str, Any], q: Dict[str, Any]) -> Optional[bool]:
+    """False: clearly worse than f16. True: shown to be as good. None: unknown.
+
+    Correctness checks decide when f16 does well on them. Otherwise answers
+    that match f16's almost word for word show the KV type changed nothing
+    (llama3-ko: identical answers with q4_0). Disagreement alone does not
+    mark a type broken, since answers also drift a little without any change.
+    """
+    verdicts = []
+    if (ref.get("recall") is not None and ref["recall"] >= QUALITY_MIN_REF
+            and q.get("recall") is not None):
+        verdicts.append(q["recall"] >= ref["recall"] - QUALITY_MAX_DROP)
+    if (ref.get("basics_hits") is not None and ref["basics_hits"] >= BASICS_MIN_REF
+            and q.get("basics_hits") is not None):
+        verdicts.append(q["basics_hits"] >= ref["basics_hits"] - BASICS_MAX_DROP)
+    if False in verdicts:
+        return False
+    if verdicts:
+        return True
+    agree = basics_agreement(ref, q)
+    if agree is not None and agree >= AGREEMENT_OK:
+        return True
+    return None
 
 
 def unload_all(base_url: str, log) -> None:
@@ -514,7 +560,7 @@ def format_text(t: Dict[str, Any]) -> str:
             )
     lines += [
         "",
-        "| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | Prefix tokens | Cold TTFT ms | Warm TTFT ms | Recall check |",
+        "| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | Prefix tokens | Cold TTFT ms | Warm TTFT ms | Quality check |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for kv in KV_TYPES:
@@ -524,7 +570,11 @@ def format_text(t: Dict[str, Any]) -> str:
         s = r.get("speed") or {}
         q = r.get("quality") or {}
         verdict = {True: "ok", False: "BROKEN", None: "no verdict"}[r.get("quality_ok")]
-        recall = "%d/%d %s" % (q["hits"], q["n"], verdict) if q else "-"
+        recall = (
+            "facts %d/%d, basics %s/%s: %s"
+            % (q["hits"], q["n"], q.get("basics_hits", "-"), q.get("basics_n", "-"), verdict)
+            if q else "-"
+        )
         lines.append(
             "| %s | %s | %s | %s | %s%s | %s | %s | %s |"
             % (kv, f(r["max_ctx"]) if r["max_ctx"] else "none",
@@ -540,19 +590,30 @@ def format_text(t: Dict[str, Any]) -> str:
     broken = [kv for kv, r in t["results"].items() if r.get("quality_ok") is False]
     if broken:
         lines.append(
-            "BROKEN: with KV %s this model lost facts from its context that f16 "
-            "recalled; it is never recommended." % ", ".join(broken)
+            "BROKEN: with KV %s this model answered clearly worse than with f16 "
+            "(lost planted facts or missed basic questions); it is never "
+            "recommended." % ", ".join(broken)
         )
     ref = (t["results"].get("f16") or {}).get("quality") or {}
+    if ref.get("basics_hits") is not None and ref["basics_hits"] < BASICS_MIN_REF:
+        sample = (ref.get("basics_answers") or [{}])[0]
+        lines.append(
+            "WARN: even with f16 this model answered only %d/%d basic questions "
+            "(asked %r, got %r). The model or its chat template looks broken; "
+            "fix that before tuning it for agent work."
+            % (ref["basics_hits"], ref["basics_n"],
+               sample.get("question", "")[:40], sample.get("answer", "")[:60])
+        )
     unjudged = [
         kv for kv, r in t["results"].items()
         if kv != "f16" and r.get("quality") and r.get("quality_ok") is None
     ]
-    if unjudged and ref.get("recall") is not None and ref["recall"] < QUALITY_MIN_REF:
+    if unjudged:
         lines.append(
-            "No verdict for %s: f16 itself found only %d/%d planted facts on this "
-            "model, too few to compare against. Check answers yourself "
-            "(`llm-tuner quality`)." % (", ".join(unjudged), ref["hits"], ref["n"])
+            "Unverified: %s changed this model's answers but there was no "
+            "reliable way to tell whether for the worse, so it is not "
+            "recommended. Compare answers yourself (`llm-tuner quality`)."
+            % ", ".join(unjudged)
         )
     rec = t["recommendation"]
     lines.append("")
