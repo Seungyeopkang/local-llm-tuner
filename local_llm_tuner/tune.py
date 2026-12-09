@@ -38,6 +38,14 @@ FULL_GPU = 0.999
 # Desktop compositors use ~0.5-1.5 GiB; much more means another app is busy.
 IDLE_WARN_MIB = 2048
 
+# Recall guard: qwen2.5-coder:7b with q4_0 KV returned garbage (0/10 planted
+# facts, f16 10/10) at both 8K and 32K, so a KV type is never recommended
+# without this check.
+QUALITY_NEEDLES = 5
+QUALITY_CTX_CAP = 16384
+QUALITY_MAX_DROP = 0.2
+QUALITY_MIN_REF = 0.6
+
 
 class TuneError(RuntimeError):
     pass
@@ -93,7 +101,11 @@ def recommend(
     """Pick the highest-precision KV type whose max on-GPU context reaches the
     target; otherwise the one that gets the most context (ties go to higher
     precision)."""
-    tested = [kv for kv in KV_TYPES if kv in results and results[kv].get("max_ctx")]
+    tested = [
+        kv for kv in KV_TYPES
+        if kv in results and results[kv].get("max_ctx")
+        and results[kv].get("quality_ok") is not False  # broken answers: never
+    ]
     if not tested:
         return None
     for kv in tested:
@@ -101,6 +113,23 @@ def recommend(
             return {"kv": kv, "num_ctx": target_ctx, "reaches_target": True}
     best = max(tested, key=lambda kv: (results[kv]["max_ctx"], -KV_TYPES.index(kv)))
     return {"kv": best, "num_ctx": results[best]["max_ctx"], "reaches_target": False}
+
+
+def best_partial(results: Dict[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Highest GPU share seen in any probe, for models that never fit fully.
+
+    Only KV types whose answers passed the recall guard count: when nothing
+    fits, the quantized types usually never got checked.
+    """
+    best = None
+    for kv, r in results.items():
+        if r.get("quality_ok") is not True:
+            continue
+        for p in r.get("probes") or []:
+            frac = p.get("gpu_fraction")
+            if frac is not None and (best is None or frac > best["gpu_fraction"]):
+                best = {"kv": kv, "ctx": p["ctx"], "gpu_fraction": frac}
+    return best
 
 
 def server_env(kv: str) -> Dict[str, str]:
@@ -265,7 +294,14 @@ def tune_kv(
     margin_mib: int,
     port: int,
     log,
+    quality_ctx: Optional[int] = None,
 ) -> Dict[str, Any]:
+    """Search, speed check and recall guard for one KV type.
+
+    quality_ctx: context for the recall guard. None for the f16 reference
+    run, which then picks it from its own result; later KV types reuse it so
+    every type answers the same questions over the same context.
+    """
     log_path = os.path.join(tempfile.gettempdir(), "llm-tuner-serve-%s.log" % kv)
     log("== KV cache %s (server log: %s)" % (kv, log_path))
     with TempServer(port, server_env(kv), log_path) as srv:
@@ -292,9 +328,15 @@ def tune_kv(
             "max_ctx": max_ctx,
             "probes": [probes[c] for c in sorted(probes)],
             "speed": None,
+            "quality": None,
+            "chars_per_token": cpt,
         }
+        if quality_ctx is None:
+            quality_ctx = min(max_ctx or candidates[0], QUALITY_CTX_CAP)
         if max_ctx is None:
             log("  nothing fits fully on the GPU")
+            if kv == "f16":
+                result["quality"] = _recall_guard(srv.url, model, quality_ctx, cpt, log)
             return result
 
         sampler = bench.VramSampler(gpu_index) if bench.VramSampler.available() else None
@@ -325,8 +367,36 @@ def tune_kv(
             "warm_ttft_ms": prefix["summary"]["warm_ttft_ms"],
             "peak_vram_mib": peak,
         }
-        result["chars_per_token"] = cpt
+        result["quality"] = _recall_guard(srv.url, model, quality_ctx, cpt, log)
         return result
+
+
+def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any]:
+    from . import quality  # quality imports this module
+
+    q = quality.needle_recall(url, model, ctx, cpt, n=QUALITY_NEEDLES)
+    log("  recall guard at ctx %d: %d/%d planted facts found" % (ctx, q["hits"], q["n"]))
+    return q
+
+
+def judge_quality(results: Dict[str, Dict[str, Any]]) -> None:
+    """Mark each KV type's quality_ok against the f16 reference, in place.
+
+    True: recall within QUALITY_MAX_DROP of f16. False: clearly worse, the
+    type is unsafe for this model. None: no verdict (f16 itself recalls too
+    little to compare against, or a result is missing).
+    """
+    ref = (results.get("f16") or {}).get("quality") or {}
+    ref_recall = ref.get("recall")
+    for kv, r in results.items():
+        if kv == "f16":
+            r["quality_ok"] = True
+            continue
+        q = r.get("quality") or {}
+        if ref_recall is None or q.get("recall") is None or ref_recall < QUALITY_MIN_REF:
+            r["quality_ok"] = None
+        else:
+            r["quality_ok"] = q["recall"] >= ref_recall - QUALITY_MAX_DROP
 
 
 def unload_all(base_url: str, log) -> None:
@@ -384,20 +454,25 @@ def run_tune(
 
     # Highest precision first, so the search can stop at the first KV type
     # that reaches the target: lower precision would only cost quality.
-    ordered = [kv for kv in KV_TYPES if kv in kv_types]
+    # f16 always runs first: it is the reference for the recall guard.
+    ordered = ["f16"] + [kv for kv in KV_TYPES if kv in kv_types and kv != "f16"]
     results: Dict[str, Dict[str, Any]] = {}
     skipped: List[str] = []
     cpt = None
+    quality_ctx = None
     for kv in ordered:
         reached = [k for k, r in results.items() if (r.get("max_ctx") or 0) >= target]
         if reached and not try_all:
             skipped.append(kv)
             continue
         r = tune_kv(kv, model, candidates, cpt, prefix_tokens, warm_runs,
-                    num_predict, gpu_index, margin_mib, port, log)
+                    num_predict, gpu_index, margin_mib, port, log, quality_ctx)
         cpt = r.get("chars_per_token", cpt)
+        if quality_ctx is None and r.get("quality"):
+            quality_ctx = r["quality"]["ctx"]
         results[kv] = r
         time.sleep(2.0)  # let the driver release the old runner's VRAM
+    judge_quality(results)
     if skipped:
         log("Skipped %s: a higher-precision KV type already reaches the target "
             "(use --all to compare them anyway)" % ",".join(skipped))
@@ -439,30 +514,59 @@ def format_text(t: Dict[str, Any]) -> str:
             )
     lines += [
         "",
-        "| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | Prefix tokens | Cold TTFT ms | Warm TTFT ms |",
-        "|---|---:|---:|---:|---:|---:|---:|",
+        "| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | Prefix tokens | Cold TTFT ms | Warm TTFT ms | Recall check |",
+        "|---|---:|---:|---:|---:|---:|---:|---|",
     ]
     for kv in KV_TYPES:
         r = t["results"].get(kv)
         if not r:
             continue
         s = r.get("speed") or {}
+        q = r.get("quality") or {}
+        verdict = {True: "ok", False: "BROKEN", None: "no verdict"}[r.get("quality_ok")]
+        recall = "%d/%d %s" % (q["hits"], q["n"], verdict) if q else "-"
         lines.append(
-            "| %s | %s | %s | %s | %s%s | %s | %s |"
+            "| %s | %s | %s | %s | %s%s | %s | %s | %s |"
             % (kv, f(r["max_ctx"]) if r["max_ctx"] else "none",
                f(s.get("peak_vram_mib")), f(s.get("decode_tps"), "%.1f"),
                f(s.get("prefix_tokens")), " TRUNCATED" if s.get("prefix_truncated") else "",
-               f(s.get("cold_ttft_ms")), f(s.get("warm_ttft_ms")))
+               f(s.get("cold_ttft_ms")), f(s.get("warm_ttft_ms")), recall)
         )
     if t.get("skipped_kv"):
         lines.append(
             "Not tested: %s (a higher-precision KV type already reaches the target; "
             "--all compares them)." % ", ".join(t["skipped_kv"])
         )
+    broken = [kv for kv, r in t["results"].items() if r.get("quality_ok") is False]
+    if broken:
+        lines.append(
+            "BROKEN: with KV %s this model lost facts from its context that f16 "
+            "recalled; it is never recommended." % ", ".join(broken)
+        )
+    ref = (t["results"].get("f16") or {}).get("quality") or {}
+    unjudged = [
+        kv for kv, r in t["results"].items()
+        if kv != "f16" and r.get("quality") and r.get("quality_ok") is None
+    ]
+    if unjudged and ref.get("recall") is not None and ref["recall"] < QUALITY_MIN_REF:
+        lines.append(
+            "No verdict for %s: f16 itself found only %d/%d planted facts on this "
+            "model, too few to compare against. Check answers yourself "
+            "(`llm-tuner quality`)." % (", ".join(unjudged), ref["hits"], ref["n"])
+        )
     rec = t["recommendation"]
     lines.append("")
     if not rec:
-        lines.append("No KV type keeps this model fully on the GPU. Try a smaller model or quantization.")
+        best = best_partial(t["results"])
+        if best:
+            lines.append(
+                "No KV type keeps this model fully on the GPU. Best seen: %d%% on GPU "
+                "with KV %s at ctx %d; the rest runs on the CPU, so expect far lower "
+                "speed. A smaller model or weight quantization fits better."
+                % (best["gpu_fraction"] * 100, best["kv"], best["ctx"])
+            )
+        else:
+            lines.append("No KV type keeps this model fully on the GPU. Try a smaller model.")
         return "\n".join(lines)
     if rec["reaches_target"]:
         lines.append(

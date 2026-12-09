@@ -71,6 +71,58 @@ class RecommendTest(unittest.TestCase):
         self.assertIsNone(tune.recommend({"f16": {"max_ctx": None}}, 32768))
 
 
+class QualityGuardTest(unittest.TestCase):
+    def _results(self, f16, q8, q4):
+        return {
+            "f16": {"max_ctx": 8192, "quality": {"recall": f16}},
+            "q8_0": {"max_ctx": 24576, "quality": {"recall": q8}},
+            "q4_0": {"max_ctx": 32768, "quality": {"recall": q4}},
+        }
+
+    def test_broken_q4_is_never_recommended(self):
+        # Measured: qwen2.5-coder:7b recalls 10/10 with f16 and q8_0, 0/10 with q4_0.
+        results = self._results(1.0, 1.0, 0.0)
+        tune.judge_quality(results)
+        self.assertEqual(
+            [results[k]["quality_ok"] for k in ("f16", "q8_0", "q4_0")], [True, True, False]
+        )
+        rec = tune.recommend(results, 32768)
+        self.assertEqual(rec, {"kv": "q8_0", "num_ctx": 24576, "reaches_target": False})
+
+    def test_small_drop_is_ok(self):
+        results = self._results(1.0, 0.8, 0.8)
+        tune.judge_quality(results)
+        self.assertTrue(results["q4_0"]["quality_ok"])
+
+    def test_no_verdict_when_f16_recalls_little(self):
+        # gemma:2b found 0/10 even with f16.
+        results = self._results(0.0, 0.0, 0.0)
+        tune.judge_quality(results)
+        self.assertIsNone(results["q8_0"]["quality_ok"])
+        self.assertEqual(tune.recommend(results, 32768)["kv"], "q4_0")
+
+
+class BestPartialTest(unittest.TestCase):
+    def test_picks_highest_share(self):
+        # Measured on qwen2.5-coder:14b, RTX 4060 8GB.
+        results = {
+            "f16": {"quality_ok": True, "probes": [
+                {"ctx": 16384, "gpu_fraction": 0.49}, {"ctx": 4096, "gpu_fraction": 0.62}]},
+            "q8_0": {"quality_ok": True, "probes": [{"ctx": 4096, "gpu_fraction": 0.65}]},
+        }
+        self.assertEqual(
+            tune.best_partial(results), {"kv": "q8_0", "ctx": 4096, "gpu_fraction": 0.65}
+        )
+
+    def test_skips_broken_and_unchecked(self):
+        results = {
+            "f16": {"quality_ok": True, "probes": [{"ctx": 4096, "gpu_fraction": 0.62}]},
+            "q8_0": {"quality_ok": None, "probes": [{"ctx": 4096, "gpu_fraction": 0.65}]},
+            "q4_0": {"quality_ok": False, "probes": [{"ctx": 4096, "gpu_fraction": 0.67}]},
+        }
+        self.assertEqual(tune.best_partial(results)["kv"], "f16")
+
+
 class ConfigTest(unittest.TestCase):
     def test_q8_windows(self):
         cfg = tune.config_snippets({"kv": "q8_0", "num_ctx": 32768}, "Windows")

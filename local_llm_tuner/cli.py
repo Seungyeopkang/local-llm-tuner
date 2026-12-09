@@ -3,7 +3,7 @@ import json
 import sys
 from typing import List, Optional
 
-from . import __version__, bench, probe, tune
+from . import __version__, bench, check, probe, quality, tune
 
 
 def _int_list(value: str) -> List[int]:
@@ -29,6 +29,16 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_probe = sub.add_parser("probe", help="detect GPU, RAM and Ollama state")
     p_probe.add_argument("--json", action="store_true", help="print JSON")
+
+    p_check = sub.add_parser(
+        "check", help="seconds-long check of the running server's agent readiness"
+    )
+    p_check.add_argument("--model", help="model to check (default: the one loaded)")
+    p_check.add_argument(
+        "--min-ctx", type=int, default=check.DEFAULT_MIN_CTX,
+        help="context an agent needs (default 32768)",
+    )
+    p_check.add_argument("--json", action="store_true", help="print JSON")
 
     p_bench = sub.add_parser(
         "bench", help="measure TTFT, cold/warm prefix reuse and VRAM on Ollama"
@@ -80,12 +90,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tune.add_argument("--json", action="store_true", help="print JSON")
     p_tune.add_argument("--out", help="also save JSON to this file")
 
+    p_quality = sub.add_parser(
+        "quality", help="measure how KV cache quantization changes answers"
+    )
+    p_quality.add_argument("model", help="installed Ollama model")
+    p_quality.add_argument(
+        "--ctx", type=int, default=None,
+        help="num_ctx to test at (default 32768, capped at the model's max)",
+    )
+    p_quality.add_argument(
+        "--kv", type=lambda v: [x.strip() for x in v.split(",") if x.strip()],
+        default=tune.KV_TYPES, help="KV cache types (f16 is always included)",
+    )
+    p_quality.add_argument("--needles", type=int, default=quality.DEFAULT_NEEDLES)
+    p_quality.add_argument("--port", type=int, default=tune.DEFAULT_PORT)
+    p_quality.add_argument("--json", action="store_true", help="print JSON")
+    p_quality.add_argument("--out", help="also save JSON to this file")
+
     args = parser.parse_args(argv)
 
     if args.command == "probe":
         report = probe.probe()
         _emit(report, args.json, probe.format_text(report), None)
         return 0
+
+    if args.command == "check":
+        try:
+            result = check.run_check(args.model, args.min_ctx)
+        except bench.BenchError as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        _emit(result, args.json, check.format_text(result), None)
+        return 0 if result["ok"] else 1
 
     if args.command == "bench":
         log = (lambda m: print(m, file=sys.stderr))
@@ -125,5 +161,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("error: %s" % e, file=sys.stderr)
             return 2
         _emit(result, args.json, tune.format_text(result), args.out)
+        return 0
+
+    if args.command == "quality":
+        log = (lambda m: print(m, file=sys.stderr))
+        try:
+            result = quality.run_quality(
+                args.model, ctx=args.ctx, kv_types=args.kv,
+                n_needles=args.needles, port=args.port, log=log,
+            )
+        except (tune.TuneError, bench.BenchError) as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        _emit(result, args.json, quality.format_text(result), args.out)
         return 0
     return 1
