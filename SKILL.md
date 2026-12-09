@@ -103,7 +103,7 @@ python -m local_llm_tuner apply --from tune.json --yes    # write
 ```
 
 - Windows: user environment variables (the tray app reads them at start).
-- macOS: `launchctl setenv` (untested).
+- macOS: `launchctl setenv`.
 - Linux with systemd: a drop-in at
   `/etc/systemd/system/ollama.service.d/llm-tuner.conf`; needs root, so
   without it the tool prints the exact `sudo` commands for the user to run.
