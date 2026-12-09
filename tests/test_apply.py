@@ -97,6 +97,12 @@ class ApplyRollbackTest(unittest.TestCase):
         self.assertEqual(self.store, {"OLLAMA_CONTEXT_LENGTH": "4096", "OLLAMA_HOST": "x"})
         self.assertFalse(os.path.exists(self.backup))
 
+    def test_failed_write_leaves_no_backup(self):
+        with mock.patch.object(apply, "write_env", side_effect=apply.ApplyError("needs root")):
+            with self.assertRaises(apply.ApplyError):
+                apply.run_apply("q8_0", 24576, yes=True, backend="systemd", backup_path=self.backup)
+        self.assertFalse(os.path.exists(self.backup))
+
     def test_rollback_without_backup(self):
         with self.assertRaises(apply.ApplyError):
             apply.run_rollback(yes=True, backup_path=self.backup)

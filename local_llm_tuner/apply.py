@@ -246,11 +246,17 @@ def run_apply(kv: str, num_ctx: int, yes: bool, backend: Optional[str] = None,
         return out
     # Keep the state from before the first apply, so repeated applies can
     # still roll back to what the user originally had.
-    if load_backup(backup_path) is None:
+    new_backup = load_backup(backup_path) is None
+    if new_backup:
         os.makedirs(os.path.dirname(backup_path), exist_ok=True)
         with open(backup_path, "w", encoding="utf-8") as f:
             json.dump({"backend": backend, "env": current}, f, indent=2)
-    write_env(backend, {k: env[k] for k in changes})
+    try:
+        write_env(backend, {k: env[k] for k in changes})
+    except Exception:
+        if new_backup:  # nothing was applied: no backup to roll back to
+            os.remove(backup_path)
+        raise
     out["applied"] = True
     out["backup"] = backup_path
     return out

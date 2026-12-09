@@ -1,54 +1,185 @@
 # local-llm-tuner
 
-**An AI Agent Skill & lightweight CLI for benchmarking and auto-tuning local LLM serving (`Ollama`, `llama.cpp`, `vLLM`) on your GPU.**
+**Find the largest context your GPU can hold for a local coding-agent model, without breaking its answers.**
 
-Stop guessing KV cache quantization, context length, or offload flags. `local-llm-tuner` probes your hardware, runs realistic serving workloads (including long-context prefix caching for coding agents), measures **TTFT**, **TPOT**, **throughput**, and **Peak VRAM**, and generates optimal launch configurations.
+An agent skill and a small CLI for [Ollama](https://ollama.com). It measures on your own machine, per KV cache type (`f16`, `q8_0`, `q4_0`):
 
----
+- the largest context that keeps the model **fully on the GPU**,
+- speed at that context (decode tok/s, cold and warm time to first token),
+- whether the KV type **breaks the model's answers** (planted facts, basic questions, coding tasks run against tests),
 
-## Why `local-llm-tuner`?
+then recommends a setting and writes it for you, with a backup.
 
-Running local LLMs on consumer GPUs (8GB–24GB VRAM)—especially as a backend for coding agents (Claude Code, Cursor, Codex, Antigravity)—hits two painful bottlenecks:
-1. **Silent VRAM OOM / CPU fallback** when context length grows (`8K` → `32K`).
-2. **Slow Time-to-First-Token (TTFT)** on repeated system prompts when prefix caching or KV cache quantization isn't tuned.
-
-Existing tools focus on single-engine load testing (`GuideLLM`, `llama-bench`) or static advice. `local-llm-tuner` bridges **hardware probing + real API benchmarking + agent-driven tuning** across `Ollama`, `llama.cpp`, and `vLLM`.
+Python 3.9+, standard library only. No dependencies.
 
 ---
 
-## Key Features (Planned)
+## Why
 
-- **Hardware & Runtime Probe**: Automatically detects GPU model, VRAM, compute capability (e.g., Ada `sm_89` FP8 support), system RAM, and installed serving backends.
-- **Agent-Realistic Workload Benchmark**:
-  - Measures **TTFT**, **TPOT (tok/s)**, **Total Latency**, and **Peak VRAM** via OpenAI-compatible endpoints.
-  - Tests **Cold vs. Warm Prefix Cache** (simulating repeated coding-agent system prompts).
-- **KV Cache & Memory Auto-Tuning**:
-  - **Ollama**: `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` (`f16` / `q8_0` / `q4_0`), `num_ctx`, `num_gpu`.
-  - **llama.cpp**: `-fa`, `-ctk` / `-ctv`, `-ngl`, `-c`, `-cb`, prompt cache tuning.
-  - **vLLM**: `--enable-prefix-caching`, `--enable-chunked-prefill`, `--kv-cache-dtype fp8`, `--gpu-memory-utilization`, `--max-model-len`.
-- **Standard Agent Skill (`SKILL.md`)**: Works out-of-the-box with Claude Code, Codex, Cursor, and Antigravity.
+Coding agents (Claude Code, OpenCode, Aider, Continue, Cline...) send long prompts: system prompt, tool definitions, file contents. Three traps on a consumer GPU:
+
+1. **Silent truncation.** Ollama loads models with a **4096-token context** by default (under 24 GB VRAM). A longer prompt loses its beginning, system prompt and tool definitions included, with no error. The model still answers, just badly.
+2. **CPU spill.** Raise the context too far and part of the model moves to the CPU. It keeps working, several times slower.
+3. **Broken KV quantization.** Compressing the KV cache buys context, but on some models it wrecks the output. On an RTX 4060, `qwen2.5-coder:7b` with `OLLAMA_KV_CACHE_TYPE=q4_0` answers *"What is 2+2?"* with *"Two thousand two two."*, while `llama3-ko 8B` with the same setting answers exactly as with f16. Guides that say "q4_0 is fine" can't know which kind your model is.
+
+The limits depend on your GPU, model, Ollama version and whatever else uses VRAM, so they are measured, not looked up.
+
+## Example result (RTX 4060 8GB, Ollama 0.40.21)
+
+```
+| KV cache | Max ctx 100% on GPU | Peak VRAM MiB | Decode tok/s | ... | Quality check |
+|---|---:|---:|---:|---|---|
+| f16  | 28672 | 6934 | 53.3 | ... | facts 5/5, basics 6/6, code 4/4: ok |
+| q8_0 | 32768 | 6328 | 52.8 | ... | facts 5/5, basics 6/6, code 4/4: ok |
+| q4_0 | 32768 | 5880 | 53.2 | ... | facts 0/5, basics 4/6, code 0/4: BROKEN |
+BROKEN: with KV q4_0 this model answered clearly worse than with f16 (...); it is never recommended.
+
+Recommendation: KV q8_0 with num_ctx 32768 (target reached, model fully on GPU).
+```
+
+| Model | Default | After tuning |
+|---|---|---|
+| qwen2.5-coder:7b | 4K context | **q8_0, 32K** (model max) fully on GPU, 53 tok/s. q4_0 rejected as broken. |
+| gemma:2b | 4K | f16, 8K (model max) |
+| llama3-ko 8B | 4K | q8_0, 8K, plus a warning: the model fails basic questions even with f16 (broken chat template) |
+| qwen2.5-coder:14b | — | doesn't fit in 8 GB at any setting (49–67% on GPU, 8 tok/s) |
+
+More: [references/reading-results.md](references/reading-results.md).
 
 ---
 
-## Benchmark Preview (RTX 4060 8GB)
+## Install
 
-> *Real measured results coming in `v0.1` (Qwen2.5-Coder 7B / 3B on RTX 4060 8GB).*
+You need [Ollama](https://ollama.com/download) on `PATH`, Python 3.9+, and the model already pulled (`ollama pull qwen2.5-coder:7b`).
 
-| Backend & Config | Context | Peak VRAM | Cold TTFT | Warm TTFT | Decode (tok/s) | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Default (FP16 KV) | 16K | TBD | TBD | TBD | TBD | Baseline |
-| Tuned (FA + Q8_0 KV + Prefix Cache) | 16K | TBD | TBD | TBD | TBD | Tuned |
+### As an agent skill
+
+The repository root is the skill (`SKILL.md` plus the Python package next to it). Clone it into your agent's skills folder:
+
+```bash
+# Claude Code (personal skills)
+git clone https://github.com/Seungyeopkang/local-llm-tuner ~/.claude/skills/local-llm-tuner
+```
+
+```powershell
+# Windows
+git clone https://github.com/Seungyeopkang/local-llm-tuner "$env:USERPROFILE\.claude\skills\local-llm-tuner"
+```
+
+For other agents that read `SKILL.md` skills, clone it into their skills directory instead.
+
+### As a CLI
+
+```bash
+pipx install git+https://github.com/Seungyeopkang/local-llm-tuner
+# or, from a clone:  pip install .
+```
+
+This installs the `llm-tuner` command. Without installing, `python -m local_llm_tuner` from the repository root does the same.
 
 ---
 
-## Roadmap
+## Usage
 
-- [ ] **v0.1**: Hardware probe + OpenAI-compatible benchmark CLI + `Ollama` tuning + `SKILL.md`
-- [ ] **v0.1.5**: `llama.cpp` (`llama-server`) auto-tuning + RTX 4060 8GB Before/After benchmark report
-- [ ] **v0.2**: `vLLM` (WSL2 / Linux / Docker) tuning including FP8 KV cache & prefix caching
-- [ ] **v0.3**: Cross-engine comparison report & one-command skill installation
+### With an agent
+
+Ask in plain words; the skill is picked up from what you describe:
+
+> I use qwen2.5-coder:7b in Ollama as the backend for my coding agent. It keeps forgetting my instructions. Can you check my setup and tune it?
+
+> What context size and KV cache type should I use for my GPU?
+
+The agent runs `check`, then `tune` (it tells you this takes 5–20 minutes and asks you to close games and other GPU apps), explains the result, and **asks before applying anything**.
+
+### With the CLI
+
+**1. Check (seconds).** Is the agent getting a usable context?
+
+```bash
+llm-tuner check --model qwen2.5-coder:7b
+```
+```
+[FAIL] Default context is 4096 tokens. Agent prompts longer than that are cut silently: ...
+[OK] Model is fully in VRAM at this context.
+```
+
+Exit code: 0 ready, 1 issues, 2 error.
+
+**2. Tune (5–20 minutes).** Close GPU-heavy apps first.
+
+```bash
+llm-tuner tune qwen2.5-coder:7b --out tune.json
+```
+
+It runs its own temporary `ollama serve` on port 11500 per KV type, so your running Ollama and its settings are untouched. It stops at the first KV type that reaches the target context.
+
+| Option | Default | |
+|---|---|---|
+| `--target-ctx N` | 65536, capped at the model max | context your agent needs |
+| `--all` | off | measure every KV type instead of stopping early |
+| `--kv f16,q8_0` | all three | KV types to try |
+| `--margin-mib N` | 300 | VRAM to keep free |
+| `--port N` | 11500 | port for the temporary server |
+
+**3. Apply.** Dry run first, then write with `--yes`:
+
+```bash
+llm-tuner apply --from tune.json          # shows what would change
+llm-tuner apply --from tune.json --yes    # writes it, backs up the old values
+```
+
+| OS | Where it writes |
+|---|---|
+| Windows | user environment variables (read by the Ollama tray app) |
+| macOS | `launchctl setenv` |
+| Linux (systemd) | `/etc/systemd/system/ollama.service.d/llm-tuner.conf` (needs root; otherwise prints the `sudo` commands) |
+| Ollama started by hand | prints `export` lines |
+
+Then **restart Ollama** (the output says how) and run `check` again. Set a value by hand instead: `llm-tuner apply --kv q8_0 --ctx 32768 --yes`.
+
+**Undo:**
+
+```bash
+llm-tuner rollback          # dry run
+llm-tuner rollback --yes    # restore the values from before the first apply
+```
+
+**Other commands**
+
+| Command | What it does |
+|---|---|
+| `llm-tuner probe` | GPU, VRAM, RAM, Ollama version, current `OLLAMA_*` settings |
+| `llm-tuner quality <model> --ctx 16384` | longer quality comparison of KV types against f16, with answers side by side |
+| `llm-tuner bench <model>` | speed of the running server at given prompt sizes |
+
+Every command takes `--json`.
 
 ---
+
+## How the quality guard decides
+
+Every KV type is tested at the same long context against the f16 reference:
+
+- **Planted facts:** five facts hidden in filler code; ask for each.
+- **Basic questions:** 2+2, 7×8, capital of France and so on.
+- **Coding tasks:** four small functions, run against test cases in an isolated Python process with a time limit.
+
+A check counts only if f16 itself does well on it. A clear drop on any check marks the KV type **BROKEN**. A quantized KV type is recommended **only when shown to hold up**; if nothing can judge it (the model fails every check even with f16), it is reported as unverified and not recommended.
+
+## Limits
+
+- Ollama only (llama.cpp and vLLM are not supported).
+- VRAM numbers need an NVIDIA GPU with `nvidia-smi`. Without one, the GPU fit still comes from Ollama's own report. AMD and Apple Silicon are untested.
+- The quality checks are a proxy: they catch broken output, not small accuracy losses on real coding work.
+- Results hold for the free VRAM at measurement time.
+
+Tested on Windows 10 and Ubuntu 24.04 (WSL2) with an RTX 4060 8GB, Ollama 0.7.0 and 0.40.21.
+
+## Development
+
+```bash
+python -m unittest discover -s tests -t .
+```
 
 ## License
 
