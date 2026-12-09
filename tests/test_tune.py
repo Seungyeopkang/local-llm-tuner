@@ -44,6 +44,19 @@ class FindMaxFitTest(unittest.TestCase):
         self.assertIsNone(best)
 
 
+class RefineTest(unittest.TestCase):
+    def test_between_rungs(self):
+        self.assertEqual(tune.refine_candidates(24576, tune.CTX_LADDER), [28672])
+        self.assertEqual(
+            tune.refine_candidates(32768, tune.CTX_LADDER), [36864, 40960, 45056]
+        )
+
+    def test_nothing_to_refine(self):
+        self.assertEqual(tune.refine_candidates(None, tune.CTX_LADDER), [])
+        self.assertEqual(tune.refine_candidates(131072, tune.CTX_LADDER), [])
+        self.assertEqual(tune.refine_candidates(4096, [4096, 8192]), [])
+
+
 class RecommendTest(unittest.TestCase):
     def test_prefers_precision_when_target_reached(self):
         results = {
@@ -117,6 +130,11 @@ class QualityVerdictTest(unittest.TestCase):
         self.assertFalse(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 2}))
         self.assertTrue(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 6}))
 
+    def test_code_failure_marks_broken(self):
+        ref = {"recall": 0.0, "basics_hits": 2, "code_solved": 4}
+        self.assertFalse(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 2, "code_solved": 1}))
+        self.assertTrue(tune.quality_verdict(ref, {"recall": 0.0, "basics_hits": 2, "code_solved": 3}))
+
     def test_one_miss_is_noise(self):
         ref = {"recall": 1.0, "basics_hits": 6}
         self.assertTrue(tune.quality_verdict(ref, {"recall": 1.0, "basics_hits": 5}))
@@ -142,6 +160,17 @@ class QualityVerdictTest(unittest.TestCase):
     def test_different_answers_stay_unknown(self):
         ref = {"recall": 0.0, "basics_hits": 0, "basics_answers": self._answers("a b c d")}
         q = {"recall": 0.0, "basics_hits": 0, "basics_answers": self._answers("x y z w")}
+        self.assertIsNone(tune.quality_verdict(ref, q))
+
+
+class GuardErrorTest(unittest.TestCase):
+    def test_failed_guard_is_unverified(self):
+        from unittest import mock
+
+        with mock.patch.object(tune, "_run_guard", side_effect=OSError("boom")):
+            q = tune._recall_guard("http://x", "m", 8192, 3.5, lambda m: None)
+        self.assertEqual(q["error"], "boom")
+        ref = {"recall": 1.0, "basics_hits": 6, "code_solved": 4}
         self.assertIsNone(tune.quality_verdict(ref, q))
 
 

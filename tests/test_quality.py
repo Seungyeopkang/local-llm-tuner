@@ -53,6 +53,66 @@ class BasicsTest(unittest.TestCase):
         self.assertTrue(quality.basics_hit("Seven", self.pattern(5)))
 
 
+class CodeTaskTest(unittest.TestCase):
+    def task(self, name):
+        return next(t for t in quality.CODE_TASKS if t["name"] == name)
+
+    def test_extract_fenced_block(self):
+        ans = "Sure!\n```python\ndef f():\n    return 1\n```\nDone."
+        self.assertEqual(quality.extract_code(ans), "def f():\n    return 1\n")
+        self.assertEqual(quality.extract_code("def f(): pass"), "def f(): pass")
+        # Cut off by the token limit before the closing fence.
+        self.assertEqual(
+            quality.extract_code("```python\ndef f():\n    return 1"), "def f():\n    return 1"
+        )
+
+    def test_correct_solution_passes_all(self):
+        code = (
+            "def is_palindrome(s):\n"
+            "    t = [c.lower() for c in s if c.isalnum()]\n"
+            "    return t == t[::-1]\n"
+        )
+        r = quality.run_code_task(code, self.task("is_palindrome"))
+        self.assertEqual((r["passed"], r["total"], r["error"]), (4, 4, None))
+
+    def test_wrong_solution_partial(self):
+        code = "def merge_sorted(a, b):\n    return a + b\n"
+        r = quality.run_code_task(code, self.task("merge_sorted"))
+        self.assertLess(r["passed"], r["total"])
+
+    def test_garbage_and_missing_function(self):
+        # What qwen2.5-coder:7b produced with q4_0 KV.
+        r = quality.run_code_task("):\n):\n", self.task("fizzbuzz"))
+        self.assertEqual(r["passed"], 0)
+        self.assertTrue(r["error"])
+        r = quality.run_code_task("x = 1", self.task("fizzbuzz"))
+        self.assertEqual(r["error"], "function fizzbuzz not defined")
+
+    def test_infinite_loop_times_out(self):
+        code = "def count_words(text):\n    while True:\n        pass\n"
+        r = quality.run_code_task(code, self.task("count_words"), timeout=2)
+        self.assertEqual(r["error"], "timeout")
+
+    def test_reference_solutions_pass(self):
+        # The test cases themselves must be right.
+        refs = {
+            "merge_sorted": "def merge_sorted(a, b):\n    return sorted(a + b)\n",
+            "count_words": (
+                "def count_words(text):\n    d = {}\n"
+                "    for w in text.lower().split():\n        d[w] = d.get(w, 0) + 1\n"
+                "    return d\n"
+            ),
+            "fizzbuzz": (
+                "def fizzbuzz(n):\n    out = []\n    for i in range(1, n + 1):\n"
+                "        s = ('Fizz' if i % 3 == 0 else '') + ('Buzz' if i % 5 == 0 else '')\n"
+                "        out.append(s or str(i))\n    return out\n"
+            ),
+        }
+        for name, code in refs.items():
+            r = quality.run_code_task(code, self.task(name))
+            self.assertEqual(r["passed"], r["total"], name)
+
+
 class CompareTest(unittest.TestCase):
     def test_agreement_against_f16(self):
         n = len(quality.OPEN_QUESTIONS)
@@ -65,6 +125,20 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(results["f16"]["exact_with_f16"], n)
         self.assertEqual(results["q4_0"]["agreement_with_f16"], 0.5)
         self.assertEqual(results["q4_0"]["exact_with_f16"], 0)
+
+
+class AskErrorTest(unittest.TestCase):
+    def test_server_abort_is_a_failed_answer(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        body = io.BytesIO(b'{"error":"prediction aborted, token repeat limit reached"}')
+        err = urllib.error.HTTPError("http://x/api/chat", 500, "Internal Server Error", {}, body)
+        with mock.patch.object(quality.bench, "_post_json", side_effect=err):
+            ans = quality._ask("http://x", "m", "s", "q", 4096, 10)
+        self.assertIn("token repeat limit", ans)
+        self.assertFalse(quality.basics_hit(ans, quality.BASICS[0][1]))
 
 
 if __name__ == "__main__":

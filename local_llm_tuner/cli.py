@@ -3,7 +3,7 @@ import json
 import sys
 from typing import List, Optional
 
-from . import __version__, bench, check, probe, quality, tune
+from . import __version__, apply, bench, check, probe, quality, tune
 
 
 def _int_list(value: str) -> List[int]:
@@ -107,6 +107,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_quality.add_argument("--json", action="store_true", help="print JSON")
     p_quality.add_argument("--out", help="also save JSON to this file")
 
+    p_apply = sub.add_parser(
+        "apply", help="write tuned settings for the Ollama server (dry run without --yes)"
+    )
+    src = p_apply.add_mutually_exclusive_group(required=True)
+    src.add_argument("--from", dest="from_file", help="tune JSON saved with --out")
+    src.add_argument("--kv", choices=tune.KV_TYPES, help="KV cache type to set")
+    p_apply.add_argument("--ctx", type=int, help="default context length (with --kv)")
+    p_apply.add_argument("--yes", action="store_true", help="actually write the settings")
+    p_apply.add_argument("--json", action="store_true", help="print JSON")
+
+    p_rollback = sub.add_parser(
+        "rollback", help="restore settings from before the first apply (dry run without --yes)"
+    )
+    p_rollback.add_argument("--yes", action="store_true", help="actually restore")
+    p_rollback.add_argument("--json", action="store_true", help="print JSON")
+
     args = parser.parse_args(argv)
 
     if args.command == "probe":
@@ -161,6 +177,31 @@ def main(argv: Optional[List[str]] = None) -> int:
             print("error: %s" % e, file=sys.stderr)
             return 2
         _emit(result, args.json, tune.format_text(result), args.out)
+        return 0
+
+    if args.command == "apply":
+        try:
+            if args.from_file:
+                rec = apply.from_tune_result(args.from_file)
+                kv, ctx = rec["kv"], rec["num_ctx"]
+            else:
+                if not args.ctx:
+                    parser.error("--kv needs --ctx")
+                kv, ctx = args.kv, args.ctx
+            result = apply.run_apply(kv, ctx, args.yes)
+        except (apply.ApplyError, OSError) as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        _emit(result, args.json, apply.format_text(result, "apply"), None)
+        return 0
+
+    if args.command == "rollback":
+        try:
+            result = apply.run_rollback(args.yes)
+        except (apply.ApplyError, OSError) as e:
+            print("error: %s" % e, file=sys.stderr)
+            return 2
+        _emit(result, args.json, apply.format_text(result, "rollback"), None)
         return 0
 
     if args.command == "quality":

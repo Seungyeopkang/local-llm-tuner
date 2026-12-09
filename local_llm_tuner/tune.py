@@ -34,6 +34,7 @@ CTX_LADDER = [4096, 8192, 16384, 24576, 32768, 49152, 65536, 98304, 131072]
 DEFAULT_TARGET_CTX = 65536  # Ollama's own advice for coding agents
 DEFAULT_PORT = 11500
 DEFAULT_MARGIN_MIB = 300
+REFINE_STEP = 4096
 FULL_GPU = 0.999
 # Desktop compositors use ~0.5-1.5 GiB; much more means another app is busy.
 IDLE_WARN_MIB = 2048
@@ -50,6 +51,9 @@ QUALITY_MIN_REF = 0.6
 BASICS_MAX_DROP = 1
 BASICS_MIN_REF = 4
 AGREEMENT_OK = 0.9
+# Coding tasks run against test cases, written with the long context loaded.
+CODE_MAX_DROP = 1
+CODE_MIN_REF = 2
 
 
 class TuneError(RuntimeError):
@@ -77,6 +81,17 @@ def ctx_candidates(model_max: Optional[int], ladder: List[int] = CTX_LADDER) -> 
     if model_max <= ladder[-1] and model_max not in out:
         out.append(model_max)
     return out
+
+
+def refine_candidates(best: Optional[int], candidates: List[int], step: int = REFINE_STEP) -> List[int]:
+    """Sizes between the best ladder rung that fit and the next one that did
+    not, every `step` tokens (24K fits, 32K not -> try 28K)."""
+    if best is None or best not in candidates:
+        return []
+    i = candidates.index(best)
+    if i + 1 >= len(candidates):
+        return []
+    return list(range(best + step, candidates[i + 1], step))
 
 
 def find_max_fit(
@@ -330,6 +345,11 @@ def tune_kv(
             return r["fits"]
 
         max_ctx, _ = find_max_fit(candidates, fits)
+        fine = refine_candidates(max_ctx, candidates)
+        if fine:
+            better, _ = find_max_fit(fine, fits)
+            if better:
+                max_ctx = better
         result: Dict[str, Any] = {
             "kv": kv,
             "max_ctx": max_ctx,
@@ -379,6 +399,16 @@ def tune_kv(
 
 
 def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any]:
+    try:
+        return _run_guard(url, model, ctx, cpt, log)
+    except (bench.BenchError, urllib.error.URLError, OSError, ValueError) as e:
+        # No verdict rather than a crashed tune: the KV type stays unverified
+        # and is not recommended.
+        log("  quality guard at ctx %d failed: %s" % (ctx, e))
+        return {"ctx": ctx, "error": str(e)}
+
+
+def _run_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, Any]:
     from . import quality  # quality imports this module
 
     q = quality.needle_recall(url, model, ctx, cpt, n=QUALITY_NEEDLES)
@@ -386,8 +416,17 @@ def _recall_guard(url: str, model: str, ctx: int, cpt: float, log) -> Dict[str, 
     q["basics_hits"] = b["hits"]
     q["basics_n"] = b["n"]
     q["basics_answers"] = b["answers"]
-    log("  quality guard at ctx %d: %d/%d planted facts, %d/%d basic questions"
-        % (ctx, q["hits"], q["n"], b["hits"], b["n"]))
+    # Same long context as the recall check, so the prefix cache is reused.
+    system = quality.build_haystack(
+        int(ctx * quality.FILL_RATIO), quality.make_needles(QUALITY_NEEDLES), cpt
+    )
+    c = quality.code_check(url, model, system, ctx)
+    q["code_solved"] = c["solved"]
+    q["code_n"] = c["n"]
+    q["code_tasks"] = c["tasks"]
+    log("  quality guard at ctx %d: %d/%d planted facts, %d/%d basic questions, "
+        "%d/%d coding tasks" % (ctx, q["hits"], q["n"], b["hits"], b["n"],
+                                c["solved"], c["n"]))
     return q
 
 
@@ -396,7 +435,8 @@ def judge_quality(results: Dict[str, Dict[str, Any]]) -> None:
 
     Two checks, each used only when f16 itself does well enough on it:
       * planted-fact recall within QUALITY_MAX_DROP of f16;
-      * basic questions within BASICS_MAX_DROP answers of f16.
+      * basic questions within BASICS_MAX_DROP answers of f16;
+      * coding tasks within CODE_MAX_DROP solved tasks of f16.
     False if either check says the KV type is clearly worse (unsafe for this
     model), True if at least one check passed and none failed, None if
     neither could judge.
@@ -435,6 +475,9 @@ def quality_verdict(ref: Dict[str, Any], q: Dict[str, Any]) -> Optional[bool]:
     if (ref.get("basics_hits") is not None and ref["basics_hits"] >= BASICS_MIN_REF
             and q.get("basics_hits") is not None):
         verdicts.append(q["basics_hits"] >= ref["basics_hits"] - BASICS_MAX_DROP)
+    if (ref.get("code_solved") is not None and ref["code_solved"] >= CODE_MIN_REF
+            and q.get("code_solved") is not None):
+        verdicts.append(q["code_solved"] >= ref["code_solved"] - CODE_MAX_DROP)
     if False in verdicts:
         return False
     if verdicts:
@@ -571,9 +614,10 @@ def format_text(t: Dict[str, Any]) -> str:
         q = r.get("quality") or {}
         verdict = {True: "ok", False: "BROKEN", None: "no verdict"}[r.get("quality_ok")]
         recall = (
-            "facts %d/%d, basics %s/%s: %s"
-            % (q["hits"], q["n"], q.get("basics_hits", "-"), q.get("basics_n", "-"), verdict)
-            if q else "-"
+            "facts %d/%d, basics %s/%s, code %s/%s: %s"
+            % (q["hits"], q["n"], q.get("basics_hits", "-"), q.get("basics_n", "-"),
+               q.get("code_solved", "-"), q.get("code_n", "-"), verdict)
+            if q.get("n") else ("check failed: no verdict" if q.get("error") else "-")
         )
         lines.append(
             "| %s | %s | %s | %s | %s%s | %s | %s | %s |"
@@ -591,7 +635,7 @@ def format_text(t: Dict[str, Any]) -> str:
     if broken:
         lines.append(
             "BROKEN: with KV %s this model answered clearly worse than with f16 "
-            "(lost planted facts or missed basic questions); it is never "
+            "(lost planted facts, missed basic questions or broke code); it is never "
             "recommended." % ", ".join(broken)
         )
     ref = (t["results"].get("f16") or {}).get("quality") or {}
@@ -643,7 +687,7 @@ def format_text(t: Dict[str, Any]) -> str:
     if rec["kv"] == "q4_0":
         lines.append("Note: q4_0 KV saves the most memory but can lower answer quality on long contexts.")
     lines.append("")
-    lines.append("Server settings (apply yourself; the tuner changed nothing):")
+    lines.append("Server settings (the tuner changed nothing; `llm-tuner apply --from <saved tune JSON> --yes` writes them with a backup, or set them yourself):")
     lines.append(t["config"]["shell"])
     lines.append("")
     lines.append("Or per model (num_ctx only; the KV type is server-wide):")

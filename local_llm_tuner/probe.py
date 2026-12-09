@@ -264,7 +264,7 @@ def build_warnings(report: Dict[str, Any]) -> List[str]:
     gpu = report["gpu"]
     if not gpu["devices"]:
         warnings.append(
-            "No NVIDIA GPU detected. Only NVIDIA GPUs are supported for now."
+            "No NVIDIA GPU found (nvidia-smi). tune and check still work from Ollama's own GPU residency report, but VRAM numbers are not shown; AMD and Apple GPUs are untested."
         )
     ollama = report["ollama"]
     if not ollama["installed"]:
